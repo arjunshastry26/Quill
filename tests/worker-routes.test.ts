@@ -1,0 +1,405 @@
+import type { ApiErrorBody, CharacterExtraction } from "@charviz/shared";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { WorkerEnv } from "../apps/worker/src/env";
+import worker from "../apps/worker/src/index";
+
+const PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.alloc(24),
+]).toString("base64");
+const traits = {
+  hair: "disheveled",
+  eyes: "unspecified",
+  outfit: "band t-shirt",
+  build: "unspecified",
+  accessories: "unspecified",
+  extra: "unspecified",
+};
+const extraction: CharacterExtraction = {
+  mode: "new",
+  matched_character_id: null,
+  character_name: "Ethan",
+  traits,
+  setting_hint: "attic",
+  image_prompt: "A young man in an attic",
+};
+
+const fetchMock = vi.fn<typeof fetch>();
+const aiRun = vi.fn<WorkerEnv["AI"]["run"]>();
+const baseEnv: WorkerEnv = { AI: { run: aiRun }, SARVAM_API_KEY: "sk-test", ALLOWED_ORIGIN: "*" };
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", fetchMock);
+  vi.spyOn(Math, "random").mockReturnValue(0);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+  fetchMock.mockReset();
+  aiRun.mockReset();
+});
+
+function reply(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status });
+}
+function post(path: string, body: unknown, env = baseEnv, headers: Record<string, string> = {}) {
+  const request = new Request(`https://proxy.test${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  return worker.fetch(request, env);
+}
+function postForm(fields: Record<string, string | Blob>) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, value);
+  return worker.fetch(new Request("https://proxy.test/render", { method: "POST", body: form }), baseEnv);
+}
+function sent(index = 0): { url: string; headers: Headers; body: Record<string, unknown> } {
+  const [url, init] = fetchMock.mock.calls[index] as [string, RequestInit];
+  return {
+    url,
+    headers: new Headers(init.headers),
+    body: JSON.parse(init.body as string) as Record<string, unknown>,
+  };
+}
+async function errorOf(response: Response): Promise<ApiErrorBody> {
+  return (await response.json()) as ApiErrorBody;
+}
+async function renderedForm(index = 0): Promise<FormData> {
+  const { body, contentType } = (aiRun.mock.calls[index] as Parameters<typeof aiRun>)[1].multipart;
+  return new Response(body, { headers: { "content-type": contentType } }).formData();
+}
+function chatReply(content: unknown) {
+  return reply({
+    choices: [
+      { message: { content: typeof content === "string" ? content : JSON.stringify(content) } },
+    ],
+    usage: {
+      prompt_tokens: 900,
+      completion_tokens: 120,
+      prompt_tokens_details: { cached_tokens: 700 },
+    },
+  });
+}
+
+describe("GET /health and CORS", () => {
+  it("reports configuration without auth", async () => {
+    const response = await worker.fetch(new Request("https://proxy.test/health"), {
+      ...baseEnv,
+      PROXY_TOKEN: "secret",
+    });
+    expect(await response.json()).toEqual({
+      ok: true,
+      service: "charviz-proxy",
+      hasSarvamKey: true,
+      hasAI: true,
+      authRequired: true,
+    });
+  });
+  it("answers preflight with 204", async () => {
+    const response = await worker.fetch(
+      new Request("https://proxy.test/gate", { method: "OPTIONS" }),
+      { ...baseEnv, PROXY_TOKEN: "secret" },
+    );
+    expect(response.status).toBe(204);
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+    expect(response.headers.get("access-control-allow-headers")).toContain("authorization");
+  });
+  it("honours an origin list", async () => {
+    const env = { ...baseEnv, ALLOWED_ORIGIN: "https://a.test, chrome-extension://abc" };
+    fetchMock.mockImplementation(async () => reply({}, 400));
+    const allowed = await post("/gate", { text: "x" }, env, { origin: "chrome-extension://abc" });
+    expect(allowed.headers.get("access-control-allow-origin")).toBe("chrome-extension://abc");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const denied = await post("/gate", { text: "x" }, env, { origin: "https://evil.test" });
+    expect(denied.status).toBe(403);
+    expect(denied.headers.get("access-control-allow-origin")).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("auth and routing", () => {
+  it("requires the bearer token when one is configured", async () => {
+    const env = { ...baseEnv, PROXY_TOKEN: "secret" };
+    for (const headers of [{}, { authorization: "Bearer wrong" }, { authorization: "secret" }]) {
+      const response = await post("/gate", { text: "x" }, env, headers as Record<string, string>);
+      expect(response.status).toBe(401);
+      expect(response.headers.get("access-control-allow-origin")).toBe("*");
+      expect(await errorOf(response)).toMatchObject({ code: "UNAUTHORIZED", retryable: false });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    fetchMock.mockResolvedValue(reply({}, 400));
+    await post("/gate", { text: "x" }, env, { authorization: "Bearer secret" });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+  it("uses the error envelope for bad routes, methods and bodies", async () => {
+    const missing = await errorOf(await post("/constructor", {}));
+    expect(missing).toMatchObject({ code: "NOT_FOUND", retryable: false });
+    expect(missing.requestId).toMatch(/^[0-9a-f-]{36}$/);
+    expect((await worker.fetch(new Request("https://proxy.test/gate"), baseEnv)).status).toBe(405);
+    expect((await post("/gate", { text: "" })).status).toBe(400);
+    expect((await post("/gate", { text: "x".repeat(70_000) })).status).toBe(413);
+  });
+  it("explains a missing Sarvam key", async () => {
+    const response = await post("/gate", { text: "x" }, { AI: baseEnv.AI });
+    expect(await errorOf(response)).toMatchObject({ code: "MISSING_SARVAM_KEY" });
+  });
+});
+
+describe("POST /gate", () => {
+  const prism = {
+    model: "sarvam-prism",
+    answers: {
+      has_visuals: { type: "noul", noul: 0.96 },
+      action: {
+        type: "choice",
+        choice: "new_character",
+        confidence: 0.85,
+        probabilities: { new_character: 0.9, trait_update: 0.08, ignore: 0.02 },
+      },
+      richness: { type: "score", score: 3.42, confidence: 0.78 },
+    },
+    usage: { input_tokens: 210, output_tokens: 0 },
+  };
+
+  it("sends only permitted fields", async () => {
+    fetchMock.mockResolvedValue(reply(prism));
+    const response = await post("/gate", { text: " Ethan wore red. " });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ answers: prism.answers, usage: prism.usage });
+    const { url, headers, body } = sent();
+    expect(url).toBe("https://api.sarvam.ai/v2/systemone");
+    expect(headers.get("api-subscription-key")).toBe("sk-test");
+    expect(Object.keys(body).sort()).toEqual(["model", "questions", "state"]);
+    expect(body.state).toBe("Ethan wore red.");
+    const questions = body.questions as Record<string, object>;
+    expect(Object.keys(questions)).toEqual(["has_visuals", "action", "richness"]);
+    for (const question of Object.values(questions)) {
+      expect(Object.keys(question).sort()).toEqual(["criteria", "instructions", "type"]);
+    }
+  });
+  it("retries 429 and 503 once", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockResolvedValueOnce(reply({}, 503)).mockResolvedValueOnce(reply(prism));
+    const recovered = post("/gate", { text: "x" });
+    await vi.runAllTimersAsync();
+    expect((await recovered).status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    fetchMock.mockReset();
+    fetchMock.mockImplementation(async () => reply({}, 429));
+    const limited = post("/gate", { text: "x" });
+    await vi.runAllTimersAsync();
+    expect(await errorOf(await limited)).toMatchObject({ retryable: true, upstreamStatus: 429 });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+  it.each([
+    [400, 502, "UPSTREAM_REJECTED"],
+    [403, 403, "INVALID_SARVAM_KEY"],
+    [422, 502, "UPSTREAM_REJECTED"],
+  ])("never retries %i", async (upstream, status, code) => {
+    fetchMock.mockImplementation(async () => reply({ error: { message: "no" } }, upstream));
+    const response = await post("/gate", { text: "x" });
+    expect(response.status).toBe(status);
+    expect(await errorOf(response)).toMatchObject({
+      code,
+      retryable: false,
+      upstreamStatus: upstream,
+    });
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+  it("times out after 15 seconds without retrying", async () => {
+    vi.useFakeTimers();
+    fetchMock.mockImplementation(() => new Promise(() => undefined));
+    const pending = post("/gate", { text: "x" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    const response = await pending;
+    expect(response.status).toBe(504);
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+});
+
+describe("POST /embed", () => {
+  const embedding = new Array<number>(768).fill(0.036);
+
+  it("adds the prefix and omits dimensions", async () => {
+    fetchMock.mockImplementation(async () =>
+      reply({ data: [{ embedding }], usage: { prompt_tokens: 28, total_tokens: 28 } }),
+    );
+    const response = await post("/embed", { text: "  Ethan  " });
+    expect(await response.json()).toEqual({
+      embedding,
+      usage: { prompt_tokens: 28, total_tokens: 28 },
+    });
+    expect(sent().url).toBe("https://api.sarvam.ai/v2/embeddings");
+    expect(sent().body).toEqual({
+      model: "embeddinggemma-2",
+      input: "task: sentence similarity | query: Ethan",
+    });
+    await post("/embed", { text: "a".repeat(4000) });
+    expect((sent(1).body.input as string).length).toBeLessThan(4000);
+  });
+  it("rejects vectors of the wrong size", async () => {
+    fetchMock.mockResolvedValue(reply({ data: [{ embedding: [1, 2] }] }));
+    expect((await errorOf(await post("/embed", { text: "x" }))).code).toBe("UPSTREAM_BAD_RESPONSE");
+  });
+});
+
+describe("POST /extract", () => {
+  const request = { passage: "Ethan wore red.", artStyle: "ink", matchedProfiles: [] };
+  const known = { id: "id-1", name: "Ethan", traits };
+
+  it("sends the documented payload with a static system prompt", async () => {
+    fetchMock.mockImplementation(async () => chatReply(extraction));
+    const response = await post("/extract", request);
+    expect(await response.json()).toEqual({
+      data: extraction,
+      usage: { prompt_tokens: 900, completion_tokens: 120, cached_tokens: 700 },
+    });
+    await post("/extract", {
+      passage: "Clara.",
+      artStyle: "charcoal",
+      context: "Library",
+      matchedProfiles: [known],
+    });
+    const first = sent(0);
+    const second = sent(1);
+    expect(first.url).toBe("https://api.sarvam.ai/v2/chat/completions");
+    expect(first.body).toMatchObject({
+      model: "sarvam-105b-conversations",
+      max_tokens: 600,
+      temperature: 0.2,
+      stream: false,
+      n: 1,
+      response_format: {
+        type: "json_schema",
+        json_schema: { name: "character_extraction", strict: true },
+      },
+    });
+    const messages = [first, second].map(
+      ({ body }) => body.messages as { role: string; content: string }[],
+    );
+    expect(messages[0]?.[0]?.role).toBe("system");
+    expect(messages[0]?.[0]?.content).toBe(messages[1]?.[0]?.content);
+    expect(messages[1]?.[1]?.content).toContain('"id":"id-1"');
+    expect(messages[1]?.[1]?.content).toContain("charcoal");
+  });
+  it("strips markdown fences and rejects malformed output", async () => {
+    fetchMock.mockResolvedValueOnce(chatReply("```json\n" + JSON.stringify(extraction) + "\n```"));
+    expect((await post("/extract", request)).status).toBe(200);
+    fetchMock.mockResolvedValueOnce(chatReply('{"mode":"new"'));
+    expect(await errorOf(await post("/extract", request))).toMatchObject({
+      code: "EXTRACT_INVALID_JSON",
+      retryable: true,
+    });
+  });
+  it("never returns an update for an unknown character", async () => {
+    const update = {
+      ...extraction,
+      mode: "update",
+      matched_character_id: "invented",
+      image_prompt: "Keeping the same face from the reference portrait",
+    };
+    fetchMock.mockImplementation(async () => chatReply({ ...update, character_name: "Clara" }));
+    const response = await post("/extract", { ...request, matchedProfiles: [known] });
+    const { data } = (await response.json()) as { data: CharacterExtraction };
+    expect(data).toMatchObject({ mode: "new", matched_character_id: null });
+    expect(data.image_prompt).not.toContain("reference portrait");
+
+    fetchMock.mockImplementation(async () => chatReply(update));
+    const byName = await post("/extract", { ...request, matchedProfiles: [known] });
+    expect(((await byName.json()) as { data: CharacterExtraction }).data).toMatchObject({
+      mode: "update",
+      matched_character_id: "id-1",
+    });
+  });
+  it("forces a new character on request", async () => {
+    fetchMock.mockResolvedValue(chatReply({ ...extraction, mode: "skip", image_prompt: "" }));
+    const response = await post("/extract", {
+      ...request,
+      matchedProfiles: [known],
+      forceNew: true,
+    });
+    const { data } = (await response.json()) as { data: CharacterExtraction };
+    expect(data.mode).toBe("new");
+    expect(data.image_prompt).toContain("band t-shirt");
+    expect(JSON.stringify(sent().body)).not.toContain("id-1");
+  });
+});
+
+describe("POST /render", () => {
+  it("builds an explicit 1024x1024 form without steps", async () => {
+    aiRun.mockResolvedValue({ image: `data:image/png;base64,${PNG}` });
+    const response = await postForm({ prompt: "A portrait" });
+    expect(await response.json()).toEqual({
+      imageBase64: PNG,
+      mimeType: "image/png",
+      isEdit: false,
+      estimatedNeurons: 104.2,
+    });
+    expect(aiRun.mock.calls[0]?.[0]).toBe("@cf/black-forest-labs/flux-2-klein-4b");
+    const form = await renderedForm();
+    expect(Array.from(form.keys()).sort()).toEqual(["height", "prompt", "width"]);
+    expect(form.get("width")).toBe("1024");
+    expect(form.get("height")).toBe("1024");
+  });
+  it("attaches the reference image for edits and detects JPEG output", async () => {
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff]), Buffer.alloc(27)]);
+    aiRun.mockResolvedValue({ image: jpeg.toString("base64") });
+    const response = await postForm({
+      prompt: "Edit",
+      seed: "7",
+      input_image_0: new Blob([new Uint8Array([1, 2, 3])], { type: "image/jpeg" }),
+    });
+    expect(await response.json()).toMatchObject({
+      isEdit: true,
+      estimatedNeurons: 125.68,
+      mimeType: "image/jpeg",
+    });
+    const form = await renderedForm();
+    const file = form.get("input_image_0") as File;
+    expect(file.type).toBe("image/jpeg");
+    expect(new Uint8Array(await file.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
+    expect(form.get("seed")).toBe("7");
+  });
+  it("maps error 3030 to CONTENT_FLAGGED without retrying", async () => {
+    aiRun.mockRejectedValue(new Error("3030: Your output has been flagged."));
+    const response = await postForm({ prompt: "x" });
+    expect(response.status).toBe(422);
+    expect(await errorOf(response)).toMatchObject({ code: "CONTENT_FLAGGED", retryable: false });
+    expect(aiRun).toHaveBeenCalledOnce();
+  });
+  it("reports an exhausted Neuron allowance", async () => {
+    aiRun.mockRejectedValue(
+      new Error("4006: you have used up your daily free allocation of 10,000 neurons"),
+    );
+    expect(await errorOf(await postForm({ prompt: "x" }))).toMatchObject({
+      code: "NEURON_QUOTA_EXCEEDED",
+      retryable: false,
+    });
+    expect(aiRun).toHaveBeenCalledOnce();
+  });
+  it("retries once when at capacity, with a fresh form", async () => {
+    vi.useFakeTimers();
+    aiRun
+      .mockRejectedValueOnce(new Error("3040: Capacity temporarily exceeded"))
+      .mockResolvedValueOnce({ image: PNG });
+    const pending = postForm({ prompt: "again" });
+    // Body parsing uses real I/O, so step the clock until the request settles.
+    let settled = false;
+    void pending.finally(() => (settled = true));
+    while (!settled) await vi.advanceTimersByTimeAsync(100);
+    expect((await pending).status).toBe(200);
+    expect(aiRun).toHaveBeenCalledTimes(2);
+    expect((await renderedForm(1)).get("prompt")).toBe("again");
+  });
+  it("rejects empty output and unsupported input", async () => {
+    aiRun.mockResolvedValue({ image: "" });
+    expect((await errorOf(await postForm({ prompt: "x" }))).code).toBe("RENDER_BAD_RESPONSE");
+    expect((await postForm({ prompt: "x", steps: "4" })).status).toBe(400);
+    expect((await post("/render", { prompt: "x" })).status).toBe(415);
+  });
+});

@@ -1,0 +1,26 @@
+{
+  "name": "charviz",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces && tsc -p tests/tsconfig.json",
+    "test": "vitest run",
+    "build": "npm run build --workspaces",
+    "dev:worker": "npm run dev -w apps/worker",
+    "build:extension": "npm run build -w apps/extension"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "fake-indexeddb": "^6.2.9",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

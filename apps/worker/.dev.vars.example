@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development. Never commit .dev.vars.
+SARVAM_API_KEY=
+# Optional: when set, the extension must send this value as a bearer token.
+PROXY_TOKEN=

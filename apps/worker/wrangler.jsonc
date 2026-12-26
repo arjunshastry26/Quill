@@ -1,0 +1,14 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "charviz-proxy",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-26",
+  "ai": {
+    "binding": "AI"
+  },
+  // Secrets (SARVAM_API_KEY, PROXY_TOKEN) are set with `wrangler secret put`, never here.
+  "vars": {
+    "ALLOWED_ORIGIN": "*",
+    "SARVAM_CHAT_URL": "https://api.sarvam.ai/v2/chat/completions"
+  }
+}
