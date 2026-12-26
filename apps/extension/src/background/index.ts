@@ -1,0 +1,392 @@
+import { PANEL_PORT, PENDING_PREFIX } from "@charviz/shared";
+import type {
+  BackgroundToContentMessage,
+  CharacterTraits,
+  ContentMessage,
+  ContentReadyReply,
+  MessageReply,
+  PanelMessage,
+  ParagraphMark,
+  PassagePayload,
+  PipelineInput,
+  PipelineState,
+  PortMessage,
+  RunMode,
+  ScanReply,
+} from "@charviz/shared";
+import {
+  clearSeen,
+  deleteCharacter,
+  getCharacter,
+  getCharactersByNovel,
+} from "../db/charvizDb";
+import { createApiClient } from "../lib/apiClient";
+import { resolveNovelKey } from "../lib/filter";
+import { toEditJpeg, toStorageWebp } from "../lib/image";
+import { getSettings } from "../lib/settings";
+import { recordUsage } from "../lib/usage";
+import { regenerate, runPipeline, saveResult } from "./pipeline";
+import type { PipelineDeps, RunOptions } from "./pipeline";
+import { findRun, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
+
+const MENU_ID = "charviz-visualize";
+
+/* ---------- Running work ---------- */
+
+let queue: Promise<unknown> = Promise.resolve();
+
+/** Runs jobs one at a time and keeps the service worker alive while a request is pending. */
+function enqueue<T>(job: () => Promise<T>): Promise<T> {
+  const next = queue.then(async () => {
+    const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo(), 20_000);
+    try {
+      return await job();
+    } finally {
+      clearInterval(keepAlive);
+    }
+  });
+  queue = next.catch(() => undefined);
+  return next;
+}
+
+async function createDeps(publish: (state: PipelineState) => void): Promise<PipelineDeps> {
+  const settings = await getSettings();
+  return {
+    settings,
+    api: createApiClient(settings),
+    images: { toStorageWebp, toEditJpeg },
+    recordUsage,
+    publish,
+  };
+}
+
+function sendToTab(tabId: number, message: BackgroundToContentMessage): Promise<unknown> {
+  return chrome.tabs.sendMessage(tabId, message);
+}
+
+function markParagraph(state: PipelineState, characterId: string, name: string): void {
+  if (state.input.tabId === undefined) return;
+  const mark: ParagraphMark = { text: state.input.text, characterId, name };
+  // The tab may have been closed or navigated since the run started.
+  sendToTab(state.input.tabId, { type: "MARK_PARAGRAPH", mark }).catch(() => undefined);
+}
+
+async function save(
+  state: PipelineState,
+  edits: { name: string; traits: CharacterTraits },
+): Promise<PipelineState> {
+  const saved = await saveResult(state, edits);
+  showRun(saved);
+  patchState({ codexRevision: getSnapshot().codexRevision + 1 });
+  if (saved.result?.savedCharacterId) {
+    markParagraph(saved, saved.result.savedCharacterId, saved.result.name);
+  }
+  return saved;
+}
+
+async function run(input: PipelineInput, options: RunOptions = {}): Promise<PipelineState> {
+  return enqueue(async () => {
+    const deps = await createDeps(showRun);
+    const state = await runPipeline(input, options, deps);
+    if (options.referenceId && state.status === "done") patchState({ pinnedReference: null });
+    if (deps.settings.autoSave && state.status === "done" && state.result) {
+      return save(state, state.result);
+    }
+    return state;
+  });
+}
+
+function runManual(input: PipelineInput): Promise<PipelineState> {
+  return run(input, { referenceId: getSnapshot().pinnedReference?.id ?? null });
+}
+
+/** Failures that would repeat for every following paragraph. */
+function isFatal(state: PipelineState): boolean {
+  return (
+    state.status === "error" &&
+    state.error?.retryable === false &&
+    state.error.code !== "CONTENT_FLAGGED" &&
+    state.error.code !== "INVALID_REQUEST"
+  );
+}
+
+async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
+  const state = await enqueue(async () => {
+    // Most paragraphs stop at the gate. The panel only shows those that get further.
+    const deps = await createDeps((next) => {
+      const passedGate = next.steps.gate === "done";
+      if (passedGate || next.status === "error") showRun(next);
+    });
+    const result = await runPipeline(input, {}, deps);
+    if (deps.settings.autoSave && result.status === "done" && result.result) {
+      return save(result, result.result);
+    }
+    return result;
+  });
+
+  if (isFatal(state)) {
+    if (input.tabId !== undefined) {
+      const stats = getSnapshot().autoScan[input.tabId];
+      if (stats) setAutoScan(input.tabId, { ...stats, enabled: false, queued: 0 });
+    }
+    return { skipped: true, mark: null, stop: true };
+  }
+
+  let mark: ParagraphMark | null = null;
+  if (state.status === "done" && state.result) {
+    mark = {
+      text: input.text,
+      characterId: state.result.savedCharacterId ?? PENDING_PREFIX + state.runId,
+      name: state.result.name,
+    };
+  } else if (state.skip?.characterId) {
+    const character = await getCharacter(state.skip.characterId);
+    if (character) mark = { text: input.text, characterId: character.id, name: character.name };
+  }
+  return { skipped: state.status !== "done", mark, stop: false };
+}
+
+/* ---------- Messages from web pages ---------- */
+
+async function toInput(
+  passage: PassagePayload,
+  tab: chrome.tabs.Tab,
+  mode: RunMode,
+): Promise<PipelineInput> {
+  const url = tab.url ?? "";
+  const { novelOverrides } = await getSettings();
+  return {
+    text: passage.text,
+    context: passage.context,
+    chapter: passage.chapter,
+    url,
+    novelKey: resolveNovelKey(url, novelOverrides),
+    mode,
+    tabId: tab.id,
+  };
+}
+
+async function contentReady(tab: chrome.tabs.Tab, tabId: number): Promise<ContentReadyReply> {
+  const stats = getSnapshot().autoScan[tabId];
+  if (stats) setAutoScan(tabId, { ...stats, queued: 0 });
+  const url = tab.url ?? "";
+  const { novelOverrides } = await getSettings();
+  const characters = await getCharactersByNovel(resolveNovelKey(url, novelOverrides));
+  const page = url.split("#")[0];
+  return {
+    autoScan: stats?.enabled ?? false,
+    marks: characters
+      .filter((character) => character.sourceUrl.split("#")[0] === page)
+      .map(({ id, name, sourceQuote }) => ({ text: sourceQuote, characterId: id, name })),
+  };
+}
+
+async function handleContentMessage(
+  message: ContentMessage,
+  tab: chrome.tabs.Tab,
+  tabId: number,
+): Promise<unknown> {
+  await stateReady;
+  switch (message.type) {
+    case "CONTENT_READY":
+      return contentReady(tab, tabId);
+    case "VISUALIZE_SELECTION":
+      await runManual(await toInput(message.passage, tab, "manual"));
+      return null;
+    case "AUTOSCAN_PARAGRAPH":
+      return scanParagraph(await toInput(message.passage, tab, "auto"));
+    case "SCAN_STATS": {
+      const stats = getSnapshot().autoScan[tabId];
+      if (stats) {
+        const { scanned, skipped, queued } = message;
+        setAutoScan(tabId, { ...stats, scanned, skipped, queued });
+      }
+      return null;
+    }
+    case "OPEN_CHARACTER":
+      if (message.characterId.startsWith(PENDING_PREFIX)) {
+        restoreRun(message.characterId.slice(PENDING_PREFIX.length));
+      } else {
+        patchState({ focusCharacterId: message.characterId });
+      }
+      return null;
+  }
+}
+
+/* ---------- Messages from the side panel ---------- */
+
+function restoreRun(runId: string): void {
+  const entry = findRun(runId);
+  if (entry) showRun(entry);
+}
+
+function requireRun(runId: string): PipelineState {
+  const state = findRun(runId);
+  if (!state) throw new Error("This result is no longer available. Highlight the passage again.");
+  return state;
+}
+
+async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
+  if (enabled && !(await getSettings()).proxyUrl) {
+    throw new Error("Enter your Worker proxy URL in Settings before turning on Auto-Scan.");
+  }
+  const message: BackgroundToContentMessage = { type: "SET_AUTOSCAN", enabled };
+  setAutoScan(tabId, enabled ? { enabled, scanned: 0, skipped: 0, queued: 0 } : null);
+  try {
+    await sendToTab(tabId, message);
+  } catch {
+    if (!enabled) return;
+    // Tabs that were open before the extension was installed have no content script yet.
+    try {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ["content.js"] });
+      await sendToTab(tabId, message);
+    } catch {
+      setAutoScan(tabId, null);
+      throw new Error("CharViz cannot run on this page.");
+    }
+  }
+}
+
+async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
+  await stateReady;
+  switch (message.type) {
+    case "RUN_TEXT":
+      await runManual(message.input);
+      return null;
+    case "VISUALIZE_ANYWAY": {
+      const { input, skip } = requireRun(message.runId);
+      // The extractor already declined this passage once, so asking again needs a firm request.
+      await run(input, { bypassChecks: true, forceNew: skip?.kind === "extract" });
+      return null;
+    }
+    case "SIMULATE_AUTOSCAN":
+      await run({ ...requireRun(message.runId).input, mode: "auto" }, { ignoreSeen: true });
+      return null;
+    case "FORCE_NEW":
+      await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
+      return null;
+    case "REGENERATE":
+      await enqueue(async () =>
+        regenerate(requireRun(message.runId), message, await createDeps(showRun)),
+      );
+      return null;
+    case "SAVE_RESULT":
+      await enqueue(() => save(requireRun(message.runId), message));
+      return null;
+    case "RESTORE_RUN":
+      restoreRun(message.runId);
+      return null;
+    case "TOGGLE_AUTOSCAN":
+      await toggleAutoScan(message.tabId, message.enabled);
+      return null;
+    case "SET_REFERENCE": {
+      const character = message.characterId ? await getCharacter(message.characterId) : undefined;
+      patchState({
+        pinnedReference: character ? { id: character.id, name: character.name } : null,
+      });
+      return null;
+    }
+    case "CONSUME_FOCUS":
+      patchState({ focusCharacterId: null });
+      return null;
+    case "DELETE_CHARACTER": {
+      await deleteCharacter(message.characterId);
+      const { pinnedReference, codexRevision } = getSnapshot();
+      patchState({
+        codexRevision: codexRevision + 1,
+        pinnedReference: pinnedReference?.id === message.characterId ? null : pinnedReference,
+      });
+      return null;
+    }
+    case "CLEAR_SEEN":
+      return clearSeen(message.novelKey);
+    case "CODEX_CHANGED":
+      patchState({ codexRevision: getSnapshot().codexRevision + 1 });
+      return null;
+  }
+}
+
+/* ---------- Listeners (registered synchronously, as MV3 requires) ---------- */
+
+/** Must run before any `await`, while Chrome still honours the user's click. */
+function openPanel(tab: chrome.tabs.Tab): void {
+  if (tab.id === undefined) return;
+  chrome.sidePanel.open({ tabId: tab.id }).catch(console.error);
+}
+
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({
+      id: MENU_ID,
+      title: "Visualize Character with CharViz",
+      contexts: ["selection"],
+    });
+  });
+});
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== MENU_ID || !tab) return;
+  openPanel(tab);
+  void (async () => {
+    await stateReady;
+    const fallback: PassagePayload = { text: info.selectionText ?? "", context: "", chapter: "" };
+    const passage =
+      tab.id === undefined
+        ? fallback
+        : await sendToTab(tab.id, { type: "GET_SELECTION" })
+            .then((reply) => (reply as PassagePayload | null) ?? fallback)
+            .catch(() => fallback);
+    await runManual(await toInput(passage, tab, "manual"));
+  })().catch(console.error);
+});
+
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id) return false;
+  const fromPanel = sender.url?.startsWith(chrome.runtime.getURL("")) ?? false;
+  const tab = sender.tab;
+  let work: Promise<unknown>;
+  if (fromPanel) {
+    work = handlePanelMessage(message as PanelMessage);
+  } else if (tab?.id !== undefined) {
+    const contentMessage = message as ContentMessage;
+    if (contentMessage.type === "VISUALIZE_SELECTION" || contentMessage.type === "OPEN_CHARACTER") {
+      openPanel(tab);
+    }
+    work = handleContentMessage(contentMessage, tab, tab.id);
+  } else {
+    return false;
+  }
+  work.then(
+    (value) => sendResponse({ ok: true, value } satisfies MessageReply<unknown>),
+    (error: unknown) =>
+      sendResponse({
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      } satisfies MessageReply<unknown>),
+  );
+  return true;
+});
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== PANEL_PORT) return;
+  const send = () =>
+    port.postMessage({ type: "SNAPSHOT", snapshot: getSnapshot() } satisfies PortMessage);
+  let unsubscribe: () => void = () => undefined;
+  let connected = true;
+  port.onDisconnect.addListener(() => {
+    connected = false;
+    unsubscribe();
+  });
+  void stateReady.then(() => {
+    if (!connected) return;
+    unsubscribe = subscribe(send);
+    send();
+  });
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  void stateReady.then(() => {
+    if (getSnapshot().autoScan[tabId]) setAutoScan(tabId, null);
+  });
+});

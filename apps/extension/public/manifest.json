@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "CharViz — Novel Character Visualizer",
+  "version": "1.0.0",
+  "description": "Turn character descriptions in English webnovels into portraits, and keep a consistent Character Codex on your device.",
+  "minimum_chrome_version": "116",
+  "permissions": ["sidePanel", "storage", "contextMenus", "activeTab", "scripting"],
+  "host_permissions": ["https://*/*", "http://*/*"],
+  "side_panel": { "default_path": "sidepanel.html" },
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": {
+    "default_title": "Open CharViz",
+    "default_icon": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" }
+  },
+  "icons": { "16": "icons/icon16.png", "48": "icons/icon48.png", "128": "icons/icon128.png" },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

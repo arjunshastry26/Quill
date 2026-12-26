@@ -1,0 +1,19 @@
+/**
+ * Hand-written bindings, so the project type-checks without running `wrangler types` first.
+ * `worker-configuration.d.ts` holds the generated equivalent.
+ */
+export interface AiBinding {
+  run(
+    model: string,
+    input: { multipart: { body: ReadableStream; contentType: string } },
+    options?: { signal?: AbortSignal },
+  ): Promise<unknown>;
+}
+
+export interface WorkerEnv {
+  AI: AiBinding;
+  SARVAM_API_KEY?: string;
+  PROXY_TOKEN?: string;
+  ALLOWED_ORIGIN?: string;
+  SARVAM_CHAT_URL?: string;
+}
