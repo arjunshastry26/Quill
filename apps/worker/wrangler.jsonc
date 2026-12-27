@@ -1,10 +1,12 @@
 {
   "$schema": "../../node_modules/wrangler/config-schema.json",
   "name": "charviz-proxy",
+  "workers_dev": true,
   "main": "src/index.ts",
   "compatibility_date": "2026-12-26",
   "ai": {
-    "binding": "AI"
+    "binding": "AI",
+    "remote": true
   },
   // Secrets (SARVAM_API_KEY, PROXY_TOKEN) are set with `wrangler secret put`, never here.
   "vars": {

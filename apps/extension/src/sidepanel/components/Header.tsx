@@ -77,7 +77,12 @@ export function Header(props: {
             title="Checks each paragraph you read on this tab"
             className={enabled ? "btn-gold" : "btn"}
             onClick={() =>
-              tab && void command({ type: "TOGGLE_AUTOSCAN", tabId: tab.id, enabled: !enabled })
+              tab &&
+              void command({
+                type: "TOGGLE_AUTOSCAN",
+                tabId: tab.id,
+                enabled: !enabled,
+              })
             }
           >
             Auto-Scan {enabled ? "on" : "off"}
@@ -98,11 +103,13 @@ export function Header(props: {
             type="button"
             aria-current={props.activeTab === name ? "page" : undefined}
             className={`border-b-2 pb-2 font-medium ${
-              props.activeTab === name ? "border-gold text-ink" : "border-transparent text-soft"
+              props.activeTab === name
+                ? "border-gold text-ink"
+                : "border-transparent text-soft"
             }`}
             onClick={() => props.onSelectTab(name)}
           >
-            {name}
+            {name === "Codex" ? "Bookmarks" : name}
           </button>
         ))}
       </nav>
