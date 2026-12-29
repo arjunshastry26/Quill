@@ -4,7 +4,7 @@ import type {
   ExtractRequest,
   ExtractResponse,
   GateResponse,
-  HealthResponse,
+  PortraitQuota,
   RenderRequest,
   RenderResponse,
 } from "@charviz/shared";
@@ -22,7 +22,7 @@ export class ApiClientError extends Error {
 }
 
 export interface CharvizApi {
-  health(): Promise<HealthResponse>;
+  quota(): Promise<PortraitQuota>;
   gate(text: string): Promise<GateResponse>;
   embed(text: string): Promise<EmbedResponse>;
   extract(request: ExtractRequest): Promise<ExtractResponse>;
@@ -31,41 +31,36 @@ export interface CharvizApi {
 
 /** The Worker may retry an upstream call once, so each limit covers two attempts and a pause. */
 const CLIENT_TIMEOUTS_MS = {
-  health: 10_000,
+  quota: 10_000,
   gate: 35_000,
   embed: 35_000,
   extract: 65_000,
   render: 95_000,
 };
 
-function baseUrl(proxyUrl: string): string {
-  const trimmed = proxyUrl.trim().replace(/\/+$/, "");
-  if (!trimmed) {
-    throw new ApiClientError(
-      "Enter your Worker proxy URL in Settings first.",
-      "PROXY_NOT_CONFIGURED",
-      false,
-    );
-  }
-  if (!/^https?:\/\/[^/\s]+/i.test(trimmed) || !URL.canParse(trimmed)) {
-    throw new ApiClientError(
-      "The Worker proxy URL must start with http:// or https://.",
-      "PROXY_URL_INVALID",
-      false,
-    );
-  }
-  return trimmed;
-}
+/** What the reader sees, by error code. The Worker's own wording is for whoever runs it. */
+const MESSAGES: Record<string, string> = {
+  CONTENT_FLAGGED:
+    "The image was blocked by a safety filter. Edit the image prompt below, or highlight a different part of the passage.",
+  RENDER_BUSY: "CharViz is busy right now. Try again in a moment.",
+  UPSTREAM_TIMEOUT: "This took too long. Try again.",
+  INVALID_REQUEST: "CharViz could not read this passage. Try highlighting a different part.",
+};
 
 function isErrorBody(value: unknown): value is ApiErrorBody {
   const body = value as Partial<ApiErrorBody> | null;
   return typeof body?.error === "string" && typeof body.code === "string";
 }
 
-export function createApiClient(config: { proxyUrl: string; proxyToken: string }): CharvizApi {
+export function createApiClient(config: {
+  proxyUrl: string;
+  proxyToken: string;
+  clientId: string;
+}): CharvizApi {
   async function call<T>(path: string, timeoutMs: number, init: RequestInit): Promise<T> {
-    const url = baseUrl(config.proxyUrl) + path;
+    const url = config.proxyUrl.replace(/\/+$/, "") + path;
     const headers = new Headers(init.headers);
+    headers.set("x-charviz-client", config.clientId);
     if (config.proxyToken) headers.set("authorization", `Bearer ${config.proxyToken}`);
 
     let response: Response;
@@ -75,36 +70,34 @@ export function createApiClient(config: { proxyUrl: string; proxyToken: string }
       raw = await response.text();
     } catch (error) {
       if (error instanceof DOMException && error.name === "TimeoutError") {
-        throw new ApiClientError("The Worker took too long to respond.", "PROXY_TIMEOUT", true);
+        throw new ApiClientError("This took too long. Try again.", "PROXY_TIMEOUT", true);
       }
       throw new ApiClientError(
-        `Could not reach the Worker at ${baseUrl(config.proxyUrl)}. Check the URL in Settings and that the Worker is running.`,
+        "Could not reach CharViz. Check your internet connection and try again.",
         "PROXY_UNREACHABLE",
         true,
       );
     }
 
-    let body: unknown;
+    let body: unknown = null;
     try {
       body = JSON.parse(raw);
     } catch {
-      throw new ApiClientError(
-        `The proxy URL answered with something other than CharViz data (HTTP ${response.status}). Check the URL in Settings.`,
-        "PROXY_BAD_RESPONSE",
-        false,
-      );
+      // Not CharViz data. Handled below.
     }
-    if (!response.ok) {
-      if (isErrorBody(body)) {
-        throw new ApiClientError(body.error, body.code, body.retryable === true);
-      }
+    if (response.ok && body !== null) return body as T;
+    if (!isErrorBody(body)) {
       throw new ApiClientError(
-        `The Worker returned HTTP ${response.status}.`,
+        "CharViz is not working right now. Try again later.",
         "PROXY_BAD_RESPONSE",
         response.status >= 500,
       );
     }
-    return body as T;
+    console.warn(`CharViz ${path}: ${body.code}: ${body.error}`);
+    const message = body.code.endsWith("_LIMIT_REACHED")
+      ? body.error
+      : (MESSAGES[body.code] ?? "Something went wrong on our side. Try again in a moment.");
+    throw new ApiClientError(message, body.code, body.retryable === true);
   }
 
   function postJson<T>(path: string, timeoutMs: number, body: unknown): Promise<T> {
@@ -116,17 +109,7 @@ export function createApiClient(config: { proxyUrl: string; proxyToken: string }
   }
 
   return {
-    async health() {
-      const health = await call<HealthResponse>("/health", CLIENT_TIMEOUTS_MS.health, {});
-      if (health.service !== "charviz-proxy") {
-        throw new ApiClientError(
-          "This URL is not a CharViz Worker.",
-          "PROXY_BAD_RESPONSE",
-          false,
-        );
-      }
-      return health;
-    },
+    quota: () => call("/quota", CLIENT_TIMEOUTS_MS.quota, {}),
     gate: (text) => postJson("/gate", CLIENT_TIMEOUTS_MS.gate, { text }),
     embed: (text) => postJson("/embed", CLIENT_TIMEOUTS_MS.embed, { text }),
     extract: (request) => postJson("/extract", CLIENT_TIMEOUTS_MS.extract, request),

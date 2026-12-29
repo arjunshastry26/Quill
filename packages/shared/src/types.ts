@@ -134,6 +134,16 @@ export interface RenderResponse {
   estimatedNeurons: number;
 }
 
+/** One person's portraits for the current UTC day. */
+export interface PortraitQuota {
+  used: number;
+  limit: number;
+  /** Can be lower than `limit - used` when everyone together is close to the daily total. */
+  left: number;
+  /** Milliseconds since the epoch. */
+  resetsAt: number;
+}
+
 export interface HealthResponse {
   ok: boolean;
   service: string;
@@ -150,7 +160,7 @@ export interface ApiErrorBody {
   requestId: string;
 }
 
-/* ---------- Settings & usage ---------- */
+/* ---------- Settings ---------- */
 
 export type ArtStyleId =
   | "illustrated_fantasy"
@@ -171,26 +181,11 @@ export interface Thresholds extends GateThresholds {
 }
 
 export interface Settings extends Thresholds {
-  proxyUrl: string;
-  proxyToken: string;
   artStyle: ArtStyleId;
   autoSave: boolean;
   theme: "dark" | "light";
   /** Maps an automatically derived novel key to the user's preferred key. */
   novelOverrides: Record<string, string>;
-}
-
-export interface SarvamUsage {
-  prismInputTokens: number;
-  embedInputTokens: number;
-  chatInputTokens: number;
-  chatCachedTokens: number;
-  chatOutputTokens: number;
-}
-
-export interface UsageTotals {
-  neurons: { day: string; used: number };
-  sarvam: SarvamUsage;
 }
 
 /* ---------- Pipeline state ---------- */
@@ -289,7 +284,6 @@ export type ContentMessage =
 export type PanelMessage =
   | { type: "RUN_TEXT"; input: PipelineInput }
   | { type: "VISUALIZE_ANYWAY"; runId: string }
-  | { type: "SIMULATE_AUTOSCAN"; runId: string }
   | { type: "FORCE_NEW"; runId: string }
   | {
       type: "REGENERATE";
@@ -304,9 +298,7 @@ export type PanelMessage =
   | { type: "TOGGLE_AUTOSCAN"; tabId: number; enabled: boolean }
   | { type: "SET_REFERENCE"; characterId: string | null }
   | { type: "CONSUME_FOCUS" }
-  | { type: "DELETE_CHARACTER"; characterId: string }
-  | { type: "CLEAR_SEEN"; novelKey: string }
-  | { type: "CODEX_CHANGED" };
+  | { type: "DELETE_CHARACTER"; characterId: string };
 
 export type BackgroundToContentMessage =
   | { type: "SET_AUTOSCAN"; enabled: boolean }

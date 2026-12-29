@@ -15,16 +15,14 @@ import type {
   ScanReply,
 } from "@charviz/shared";
 import {
-  clearSeen,
   deleteCharacter,
   getCharacter,
   getCharactersByNovel,
 } from "../db/charvizDb";
-import { createApiClient } from "../lib/apiClient";
+import { connect } from "../lib/connection";
 import { resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
-import { recordUsage } from "../lib/usage";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import { findRun, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
@@ -50,12 +48,10 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
 }
 
 async function createDeps(publish: (state: PipelineState) => void): Promise<PipelineDeps> {
-  const settings = await getSettings();
   return {
-    settings,
-    api: createApiClient(settings),
+    settings: await getSettings(),
+    api: await connect(),
     images: { toStorageWebp, toEditJpeg },
-    recordUsage,
     publish,
   };
 }
@@ -226,9 +222,6 @@ function requireRun(runId: string): PipelineState {
 }
 
 async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
-  if (enabled && !(await getSettings()).proxyUrl) {
-    throw new Error("Enter your Worker proxy URL in Settings before turning on Auto-Scan.");
-  }
   const message: BackgroundToContentMessage = { type: "SET_AUTOSCAN", enabled };
   setAutoScan(
     tabId,
@@ -261,9 +254,6 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await run(input, { bypassChecks: true, forceNew: skip?.kind === "extract" });
       return null;
     }
-    case "SIMULATE_AUTOSCAN":
-      await run({ ...requireRun(message.runId).input, mode: "auto" }, { ignoreSeen: true });
-      return null;
     case "FORCE_NEW":
       await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
       return null;
@@ -300,11 +290,6 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       });
       return null;
     }
-    case "CLEAR_SEEN":
-      return clearSeen(message.novelKey);
-    case "CODEX_CHANGED":
-      patchState({ codexRevision: getSnapshot().codexRevision + 1 });
-      return null;
   }
 }
 

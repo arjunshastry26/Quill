@@ -6,6 +6,7 @@ import type {
 } from "@charviz/shared";
 import { useEffect, useRef, useState } from "react";
 import type { ExtensionState } from "../hooks/useExtensionState";
+import { quotaMessage } from "./QuotaBar";
 
 interface Draft {
   name: string;
@@ -35,6 +36,7 @@ function ResultCard({
   const { command } = state;
   const [draft, setDraft] = useState(() => toDraft(result));
   const busy = run.status === "running";
+  const noneLeft = state.quota?.left === 0;
 
   // Take over the stored values after a render or save, but keep edits made in the meantime.
   const synced = useRef(result);
@@ -123,7 +125,7 @@ function ResultCard({
         <button
           type="button"
           className="btn"
-          disabled={busy}
+          disabled={busy || noneLeft}
           onClick={() => void command({ type: "REGENERATE", runId, ...draft })}
         >
           Regenerate
@@ -131,7 +133,7 @@ function ResultCard({
         <button
           type="button"
           className="btn col-span-2"
-          disabled={busy}
+          disabled={busy || noneLeft}
           title="Use this if CharViz matched the wrong character"
           onClick={() => void command({ type: "FORCE_NEW", runId })}
         >
@@ -179,14 +181,7 @@ function ResultCard({
   );
 }
 
-function EmptyState({
-  state,
-  onOpenSettings,
-}: {
-  state: ExtensionState;
-  onOpenSettings(): void;
-}) {
-  const configured = state.settings.proxyUrl !== "";
+function EmptyState({ state }: { state: ExtensionState }) {
   return (
     <div className="panel space-y-3 text-center">
       <h2 className="text-base font-semibold">
@@ -196,34 +191,26 @@ function EmptyState({
         Select a passage in your novel and press Visualize. If the site blocks
         selecting text, turn on Auto-Scan and just keep reading.
       </p>
-      {configured ? (
-        <button
-          type="button"
-          className="btn-gold"
-          onClick={() =>
-            void state.command({
-              type: "RUN_TEXT",
-              input: {
-                text: SAMPLE_PASSAGE,
-                context: "",
-                url: "",
-                chapter: "Sample",
-                novelKey: "charviz-sample",
-                mode: "manual",
-              },
-            })
-          }
-        >
-          Test with Ethan sample
-        </button>
-      ) : (
-        <>
-          <p>Enter your Worker proxy URL before the first portrait.</p>
-          <button type="button" className="btn-gold" onClick={onOpenSettings}>
-            Open Settings
-          </button>
-        </>
-      )}
+      <button
+        type="button"
+        className="btn-gold"
+        disabled={state.quota?.left === 0}
+        onClick={() =>
+          void state.command({
+            type: "RUN_TEXT",
+            input: {
+              text: SAMPLE_PASSAGE,
+              context: "",
+              url: "",
+              chapter: "Sample",
+              novelKey: "charviz-sample",
+              mode: "manual",
+            },
+          })
+        }
+      >
+        Test with Ethan sample
+      </button>
     </div>
   );
 }
@@ -231,12 +218,14 @@ function EmptyState({
 export function PreviewTab(props: {
   state: ExtensionState;
   onOpenCharacter(id: string): void;
-  onOpenSettings(): void;
 }) {
   const { snapshot, command } = props.state;
   if (!snapshot) return <p className="text-soft">Loading…</p>;
   const { current: run, history, pinnedReference } = snapshot;
-  const { tab } = props.state;
+  const { tab, quota } = props.state;
+  // The notice above the result already says this, in local time.
+  const outOfPortraits =
+    quota?.left === 0 && run?.error?.code.endsWith("_LIMIT_REACHED") === true;
   const scan = tab ? snapshot.autoScan[tab.id] : undefined;
   const skipCharacterId = run?.skip?.characterId;
 
@@ -309,7 +298,13 @@ export function PreviewTab(props: {
         </div>
       )}
 
-      {run?.status === "error" && run.error && (
+      {quota?.left === 0 && (
+        <p role="status" className="panel border-gold">
+          {quotaMessage(quota)} Your bookmarks still work.
+        </p>
+      )}
+
+      {run?.status === "error" && run.error && !outOfPortraits && (
         <div role="alert" className="panel space-y-3 border-danger">
           <h2 className="font-semibold text-danger">
             Could not finish this portrait
@@ -327,33 +322,12 @@ export function PreviewTab(props: {
                 Try again
               </button>
             )}
-            {/^(PROXY_|UNAUTHORIZED)/.test(run.error.code) && (
-              <button
-                type="button"
-                className="btn"
-                onClick={props.onOpenSettings}
-              >
-                Open Settings
-              </button>
-            )}
           </div>
         </div>
       )}
 
       {run?.result && (
         <ResultCard key={run.runId} run={run} state={props.state} />
-      )}
-
-      {run && run.status !== "running" && run.input.mode === "manual" && (
-        <button
-          type="button"
-          className="text-soft underline"
-          onClick={() =>
-            void command({ type: "SIMULATE_AUTOSCAN", runId: run.runId })
-          }
-        >
-          Check how Auto-Scan would treat this passage
-        </button>
       )}
 
       {history.length > 0 && (
@@ -382,7 +356,7 @@ export function PreviewTab(props: {
       )}
 
       {!run && !scan?.enabled && (
-        <EmptyState state={props.state} onOpenSettings={props.onOpenSettings} />
+        <EmptyState state={props.state} />
       )}
     </div>
   );

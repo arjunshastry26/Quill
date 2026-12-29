@@ -19,14 +19,11 @@ import {
 import type { PipelineDeps } from "../apps/extension/src/background/pipeline";
 import {
   deleteCharacter,
-  getAllCharacters,
   getCharacter,
   getCharactersByNovel,
 } from "../apps/extension/src/db/charvizDb";
-import { exportCodex, importCodex } from "../apps/extension/src/db/portability";
 import { ApiClientError } from "../apps/extension/src/lib/apiClient";
 import { normalizeSettings } from "../apps/extension/src/lib/settings";
-import { addUsage, currentUsage, estimateSarvamInr } from "../apps/extension/src/lib/usage";
 
 const traits = (patch: Partial<CharacterTraits> = {}): CharacterTraits => ({
   hair: "unspecified",
@@ -68,7 +65,7 @@ const answers = (noul = 0.96): GateAnswers => ({
 let novel = 0;
 let input: PipelineInput;
 const api = {
-  health: vi.fn(),
+  quota: vi.fn(),
   gate: vi.fn(),
   embed: vi.fn(),
   extract: vi.fn(),
@@ -82,7 +79,6 @@ const deps: PipelineDeps = {
     toStorageWebp: async (blob) => new Blob([blob], { type: "image/webp" }),
     toEditJpeg: async (blob) => new Blob([blob], { type: "image/jpeg" }),
   },
-  recordUsage: async () => undefined,
   publish: (state) => void published.push(state),
 };
 
@@ -229,30 +225,13 @@ describe("saveResult", () => {
   });
 });
 
-describe("portability", () => {
-  it("round-trips a character and rejects bad entries", async () => {
+describe("deleteCharacter", () => {
+  it("lets Auto-Scan look at the character's paragraph again", async () => {
     const saved = await runAndSave();
-    const id = saved.result?.savedCharacterId as string;
-    const codex = JSON.parse(await exportCodex()) as { characters: Record<string, unknown>[] };
-    const before = await getCharacter(id);
-    await deleteCharacter(id);
-    expect(await getCharacter(id)).toBeUndefined();
-
-    const total = codex.characters.length;
-    codex.characters.push({ id: "bad" });
-    codex.characters.push({
-      ...codex.characters.find((entry) => entry.id === id),
-      id: "link",
-      sourceUrl: "javascript:alert(1)",
-    });
-    const summary = await importCodex(JSON.stringify(codex));
-    expect(summary).toEqual({ imported: 2, unchanged: total - 1, invalid: 1 });
-    const after = await getCharacter(id);
-    expect(after?.embedding).toEqual(before?.embedding);
-    expect(await after?.imageBlob.text()).toBe(await before?.imageBlob.text());
-    expect((await getCharacter("link"))?.sourceUrl).toBe("");
-    expect((await getAllCharacters()).length).toBe(total + 1);
-    await expect(importCodex("{}")).rejects.toThrow("not a CharViz Codex export");
+    expect((await runPipeline(input, {}, deps)).skip?.kind).toBe("seen");
+    await deleteCharacter(saved.result?.savedCharacterId as string);
+    expect(await getCharactersByNovel(input.novelKey)).toHaveLength(0);
+    expect((await runPipeline(input, {}, deps)).status).toBe("done");
   });
 });
 
@@ -272,19 +251,9 @@ describe("helpers", () => {
     expect(edited.length).toBeLessThanOrEqual(1500);
     expect(edited).toContain("eyes: green");
   });
-  it("counts cached tokens once and resets Neurons each UTC day", () => {
-    const day1 = Date.UTC(2026, 0, 1, 23, 59);
-    const totals = addUsage(currentUsage(undefined, day1), {
-      neurons: 104.2,
-      chat: { prompt_tokens: 1_000_000, cached_tokens: 400_000, completion_tokens: 1_000_000 },
-    });
-    expect(estimateSarvamInr(totals.sarvam).total).toBeCloseTo(6 + 0.1 + 25);
-    expect(currentUsage(totals, day1).neurons.used).toBe(104.2);
-    expect(currentUsage(totals, day1 + 120_000).neurons.used).toBe(0);
-    expect(currentUsage(totals, day1 + 120_000).sarvam).toEqual(totals.sarvam);
-  });
   it("discards invalid settings", () => {
-    const stored = { artStyle: "nope", prismNoulMin: 7, matchSimThreshold: 0.4 };
-    expect(normalizeSettings(stored)).toEqual({ ...DEFAULT_SETTINGS, matchSimThreshold: 0.4 });
+    // Versions before 1.2 also stored thresholds and a proxy URL, which no longer apply.
+    const stored = { artStyle: "nope", theme: "light", matchSimThreshold: 0.4, proxyUrl: "x" };
+    expect(normalizeSettings(stored)).toEqual({ ...DEFAULT_SETTINGS, theme: "light" });
   });
 });

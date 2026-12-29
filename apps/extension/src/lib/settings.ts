@@ -1,32 +1,16 @@
 import { ART_STYLES, DEFAULT_SETTINGS } from "@charviz/shared";
-import type { Settings, Thresholds } from "@charviz/shared";
+import type { Settings } from "@charviz/shared";
 import { deriveNovelKey } from "./filter";
 
 export const SETTINGS_KEY = "charviz_settings";
 
-const THRESHOLD_MAX: Record<keyof Thresholds, number> = {
-  prismNoulMin: 1,
-  prismChoiceMin: 1,
-  prismRichnessMin: 4,
-  dedupSimThreshold: 1,
-  matchSimThreshold: 1,
-};
-
-/** Fills gaps with defaults and discards values of the wrong type or out of range. */
+/** Fills gaps with defaults and discards values of the wrong type. Thresholds always come from the defaults. */
 export function normalizeSettings(stored: unknown): Settings {
   const raw = (typeof stored === "object" && stored !== null ? stored : {}) as Partial<Settings>;
   const settings: Settings = { ...DEFAULT_SETTINGS };
-  if (typeof raw.proxyUrl === "string") settings.proxyUrl = raw.proxyUrl.trim();
-  if (typeof raw.proxyToken === "string") settings.proxyToken = raw.proxyToken.trim();
   if (raw.artStyle && Object.hasOwn(ART_STYLES, raw.artStyle)) settings.artStyle = raw.artStyle;
   if (typeof raw.autoSave === "boolean") settings.autoSave = raw.autoSave;
   if (raw.theme === "light") settings.theme = "light";
-  for (const key of Object.keys(THRESHOLD_MAX) as (keyof Thresholds)[]) {
-    const value = raw[key];
-    if (typeof value === "number" && value >= 0 && value <= THRESHOLD_MAX[key]) {
-      settings[key] = value;
-    }
-  }
   settings.novelOverrides = { ...(raw.novelOverrides ?? {}) };
   return settings;
 }
