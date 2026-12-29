@@ -112,10 +112,9 @@ function isFatal(state: PipelineState): boolean {
 
 async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
   const state = await enqueue(async () => {
-    // Most paragraphs stop at the gate. The panel only shows those that get further.
+    // Most paragraphs lead nowhere. Only a portrait or a failure may replace what is on screen.
     const deps = await createDeps((next) => {
-      const passedGate = next.steps.gate === "done";
-      if (passedGate || next.status === "error") showRun(next);
+      if (next.result || next.status === "error") showRun(next);
     });
     const result = await runPipeline(input, {}, deps);
     if (deps.settings.autoSave && result.status === "done" && result.result) {
@@ -198,8 +197,8 @@ async function handleContentMessage(
     case "SCAN_STATS": {
       const stats = getSnapshot().autoScan[tabId];
       if (stats) {
-        const { scanned, skipped, queued } = message;
-        setAutoScan(tabId, { ...stats, scanned, skipped, queued });
+        const { scanned, skipped, queued, readable } = message;
+        setAutoScan(tabId, { ...stats, scanned, skipped, queued, readable });
       }
       return null;
     }
@@ -231,7 +230,10 @@ async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
     throw new Error("Enter your Worker proxy URL in Settings before turning on Auto-Scan.");
   }
   const message: BackgroundToContentMessage = { type: "SET_AUTOSCAN", enabled };
-  setAutoScan(tabId, enabled ? { enabled, scanned: 0, skipped: 0, queued: 0 } : null);
+  setAutoScan(
+    tabId,
+    enabled ? { enabled, scanned: 0, skipped: 0, queued: 0, readable: true } : null,
+  );
   try {
     await sendToTab(tabId, message);
   } catch {

@@ -1,110 +1,121 @@
 import type { ParagraphMark, ScanReply } from "@charviz/shared";
-import { normalizeText, shouldSkipParagraph } from "../lib/filter";
-import { findParagraphs, guessChapter, surroundingContext } from "./extractor";
+import { shouldSkipParagraph } from "../lib/filter";
+import { findUnits, guessChapter, isOnScreen, unitContext } from "./extractor";
+import type { TextUnit } from "./extractor";
 import { send } from "./messaging";
 
 const DWELL_MS = 1200;
 const VISIBLE_RATIO = 0.6;
+const TICK_MS = 400;
+/** Text inside frames and shadow roots changes without notice, so the page is also re-read. */
+const REREAD_MS = 5000;
+/** Less story text than this means the chapter is probably drawn as images. */
+const MIN_READABLE_CHARS = 200;
+const READABLE_GRACE_MS = 4000;
+
+interface QueuedPassage {
+  unit: TextUnit;
+  context: string;
+}
 
 /** Queues paragraphs the reader has dwelt on and submits them one at a time. */
 export class AutoScanner {
-  private readonly mark: (element: HTMLElement, mark: ParagraphMark) => void;
-  private observer: IntersectionObserver | null = null;
+  private readonly mark: (unit: TextUnit, mark: ParagraphMark) => void;
+  private timer = 0;
   private mutations: MutationObserver | null = null;
-  private readonly timers = new Map<Element, number>();
-  private handled = new WeakSet<Element>();
-  private queue: HTMLElement[] = [];
+  private units: TextUnit[] = [];
+  private stale = true;
+  private readAt = 0;
+  private startedAt = 0;
+  /** When each paragraph came into view. Keyed by text, as sites often rebuild their elements. */
+  private readonly visibleSince = new Map<string, number>();
+  private handled = new Set<string>();
+  private queue: QueuedPassage[] = [];
   private processing = false;
   private scanned = 0;
   private skipped = 0;
+  private readable = true;
 
-  constructor(mark: (element: HTMLElement, mark: ParagraphMark) => void) {
+  constructor(mark: (unit: TextUnit, mark: ParagraphMark) => void) {
     this.mark = mark;
   }
 
   start(): void {
-    if (this.observer) return;
-    this.handled = new WeakSet();
+    if (this.timer) return;
+    this.handled = new Set();
+    this.visibleSince.clear();
     this.scanned = 0;
     this.skipped = 0;
-    this.observer = new IntersectionObserver((entries) => this.onIntersect(entries), {
-      threshold: [0.2, 0.4, VISIBLE_RATIO],
-    });
-    this.observeAll();
-    // Infinite-scroll readers append chapters after load.
-    let pending = 0;
+    this.readable = true;
+    this.stale = true;
+    this.startedAt = performance.now();
     this.mutations = new MutationObserver(() => {
-      clearTimeout(pending);
-      pending = window.setTimeout(() => this.observeAll(), 500);
+      this.stale = true;
     });
-    this.mutations.observe(document.body, { childList: true, subtree: true });
-    document.addEventListener("visibilitychange", this.onVisibilityChange);
+    this.mutations.observe(document.body, { childList: true, subtree: true, characterData: true });
+    this.timer = window.setInterval(() => this.tick(), TICK_MS);
+    this.report();
+    this.tick();
+  }
+
+  /** Stops watching and drops everything that has not been sent yet. */
+  stop(): void {
+    clearInterval(this.timer);
+    this.timer = 0;
+    this.mutations?.disconnect();
+    this.mutations = null;
+    this.visibleSince.clear();
+    this.units = [];
+    this.queue = [];
+  }
+
+  private tick(): void {
+    if (document.hidden) {
+      this.visibleSince.clear();
+      return;
+    }
+    const now = performance.now();
+    const sinceRead = now - this.readAt;
+    // Some readers keep replacing their elements, which leaves the last reading pointing at nothing.
+    const detached = this.units.some((unit) => !unit.pieces[0]?.node.isConnected);
+    const due = sinceRead >= REREAD_MS || (this.stale && sinceRead >= TICK_MS * 2);
+    if (due || detached || this.units.length === 0) {
+      this.units = findUnits();
+      this.stale = false;
+      this.readAt = now;
+      this.checkReadable(now);
+    }
+    this.units.forEach((unit, index) => {
+      if (this.handled.has(unit.text)) return;
+      if (!isOnScreen(unit, VISIBLE_RATIO)) {
+        this.visibleSince.delete(unit.text);
+        return;
+      }
+      const since = this.visibleSince.get(unit.text);
+      if (since === undefined) this.visibleSince.set(unit.text, now);
+      else if (now - since >= DWELL_MS) this.accept(unit, index);
+    });
+  }
+
+  private checkReadable(now: number): void {
+    const length = this.units
+      .filter((unit) => !shouldSkipParagraph(unit.text).skip)
+      .reduce((sum, unit) => sum + unit.text.length, 0);
+    const readable = length >= MIN_READABLE_CHARS || now - this.startedAt < READABLE_GRACE_MS;
+    if (readable === this.readable) return;
+    this.readable = readable;
     this.report();
   }
 
-  /** Stops observing and drops everything that has not been sent yet. */
-  stop(): void {
-    this.observer?.disconnect();
-    this.observer = null;
-    this.mutations?.disconnect();
-    this.mutations = null;
-    this.clearTimers();
-    this.queue = [];
-    document.removeEventListener("visibilitychange", this.onVisibilityChange);
-  }
-
-  private readonly onVisibilityChange = (): void => {
-    if (document.hidden) {
-      this.clearTimers();
-    } else if (this.observer) {
-      // Observing again reports the current visibility, which restarts the dwell timers.
-      this.observer.disconnect();
-      this.observeAll();
-    }
-  };
-
-  private observeAll(): void {
-    if (!this.observer) return;
-    for (const paragraph of findParagraphs(document)) {
-      if (!this.handled.has(paragraph)) this.observer.observe(paragraph);
-    }
-  }
-
-  private clearTimers(): void {
-    for (const timer of this.timers.values()) clearTimeout(timer);
-    this.timers.clear();
-  }
-
-  private onIntersect(entries: IntersectionObserverEntry[]): void {
-    for (const entry of entries) {
-      const element = entry.target as HTMLElement;
-      // A paragraph taller than the window can never be 60% visible, so filling 60% also counts.
-      const visible =
-        entry.intersectionRatio >= VISIBLE_RATIO ||
-        entry.intersectionRect.height >= window.innerHeight * VISIBLE_RATIO;
-      if (!visible || document.hidden) {
-        clearTimeout(this.timers.get(element));
-        this.timers.delete(element);
-      } else if (!this.timers.has(element) && !this.handled.has(element)) {
-        this.timers.set(
-          element,
-          window.setTimeout(() => this.accept(element), DWELL_MS),
-        );
-      }
-    }
-  }
-
-  private accept(element: HTMLElement): void {
-    this.timers.delete(element);
-    this.handled.add(element);
-    this.observer?.unobserve(element);
-    if (shouldSkipParagraph(element.textContent ?? "").skip) {
+  private accept(unit: TextUnit, index: number): void {
+    this.visibleSince.delete(unit.text);
+    this.handled.add(unit.text);
+    if (shouldSkipParagraph(unit.text).skip) {
       this.scanned += 1;
       this.skipped += 1;
-      this.report();
-      return;
+    } else {
+      this.queue.push({ unit, context: unitContext(this.units, index) });
     }
-    this.queue.push(element);
     this.report();
     void this.drain();
   }
@@ -113,21 +124,17 @@ export class AutoScanner {
     if (this.processing) return;
     this.processing = true;
     try {
-      for (let element = this.queue.shift(); element; element = this.queue.shift()) {
-        const text = normalizeText(element.textContent ?? "");
+      for (let next = this.queue.shift(); next; next = this.queue.shift()) {
+        const { unit, context } = next;
         const reply = await send<ScanReply>({
           type: "AUTOSCAN_PARAGRAPH",
-          passage: {
-            text,
-            context: surroundingContext(element, text),
-            chapter: guessChapter(document),
-          },
+          passage: { text: unit.text, context, chapter: guessChapter(document) },
         });
         this.scanned += 1;
         if (!reply || reply.skipped) this.skipped += 1;
-        if (reply?.mark) this.mark(element, reply.mark);
+        if (reply?.mark) this.mark(unit, reply.mark);
         if (!reply || reply.stop) this.stop();
-        else if (this.observer) this.report();
+        else if (this.timer) this.report();
       }
     } finally {
       this.processing = false;
@@ -140,6 +147,7 @@ export class AutoScanner {
       scanned: this.scanned,
       skipped: this.skipped,
       queued: this.queue.length,
+      readable: this.readable,
     });
   }
 }

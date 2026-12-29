@@ -256,6 +256,8 @@ export interface AutoScanStats {
   scanned: number;
   skipped: number;
   queued: number;
+  /** False when the page has no text to read, such as a chapter shown as images. */
+  readable: boolean;
 }
 
 export interface ExtensionSnapshot {
@@ -281,7 +283,7 @@ export type ContentMessage =
   | { type: "CONTENT_READY" }
   | { type: "VISUALIZE_SELECTION"; passage: PassagePayload }
   | { type: "AUTOSCAN_PARAGRAPH"; passage: PassagePayload }
-  | { type: "SCAN_STATS"; scanned: number; skipped: number; queued: number }
+  | { type: "SCAN_STATS"; scanned: number; skipped: number; queued: number; readable: boolean }
   | { type: "OPEN_CHARACTER"; characterId: string };
 
 export type PanelMessage =

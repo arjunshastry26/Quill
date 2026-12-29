@@ -45,7 +45,7 @@ Both end up in **Bookmarks** with their portrait, traits, chapter and original q
 - **Highlight to visualize.** Select a passage, press **Visualize**, and the portrait appears in the side panel within seconds.
 - **Consistent characters.** An outfit change edits the saved portrait instead of starting over.
 - **Look history.** Switch between **Now** and **Before** to see how a character has changed.
-- **Auto-Scan.** Let CharViz check paragraphs as you read. It skips dialogue, site navigation and descriptions it has already seen.
+- **Auto-Scan.** Let CharViz check paragraphs as you read, even on sites that block selecting text. It skips dialogue, site navigation and descriptions it has already seen.
 - **Bookmarks for every novel.** Search by name or trait, reopen the source page, or download a portrait.
 - **You have the last word.** **Regenerate** a portrait you don't like, or press **Force New Character** if it matched the wrong person.
 - **Five art styles.** Illustrated fantasy, anime / manhwa, digital painting, comic ink and charcoal sketch.

@@ -193,8 +193,8 @@ function EmptyState({
         Highlight a character description
       </h2>
       <p className="text-soft">
-        Select a passage in your novel and press Visualize, or turn on Auto-Scan
-        to check paragraphs as you read.
+        Select a passage in your novel and press Visualize. If the site blocks
+        selecting text, turn on Auto-Scan and just keep reading.
       </p>
       {configured ? (
         <button
@@ -236,6 +236,8 @@ export function PreviewTab(props: {
   const { snapshot, command } = props.state;
   if (!snapshot) return <p className="text-soft">Loading…</p>;
   const { current: run, history, pinnedReference } = snapshot;
+  const { tab } = props.state;
+  const scan = tab ? snapshot.autoScan[tab.id] : undefined;
   const skipCharacterId = run?.skip?.characterId;
 
   return (
@@ -255,6 +257,20 @@ export function PreviewTab(props: {
             Cancel
           </button>
         </div>
+      )}
+
+      {scan?.enabled && !scan.readable && (
+        <p role="status" className="panel text-soft">
+          Auto-Scan cannot find readable text on this page. The chapter may be
+          shown as images.
+        </p>
+      )}
+
+      {scan?.enabled && scan.readable && !run && (
+        <p role="status" className="panel text-soft">
+          Auto-Scan is on. Keep reading, and a portrait appears here when a
+          character is described.
+        </p>
       )}
 
       {run?.status === "running" && (
@@ -365,7 +381,7 @@ export function PreviewTab(props: {
         </section>
       )}
 
-      {!run && (
+      {!run && !scan?.enabled && (
         <EmptyState state={props.state} onOpenSettings={props.onOpenSettings} />
       )}
     </div>
