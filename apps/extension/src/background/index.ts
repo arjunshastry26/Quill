@@ -15,17 +15,19 @@ import type {
   ScanReply,
 } from "@charviz/shared";
 import {
+  clearSeen,
   deleteCharacter,
   getCharacter,
   getCharactersByNovel,
 } from "../db/charvizDb";
-import { connect } from "../lib/connection";
-import { normalizeText, resolveNovelKey } from "../lib/filter";
+import { createApiClient } from "../lib/apiClient";
+import { resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
+import { recordUsage } from "../lib/usage";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
-import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
+import { findRun, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
 
 const MENU_ID = "charviz-visualize";
 
@@ -48,10 +50,12 @@ function enqueue<T>(job: () => Promise<T>): Promise<T> {
 }
 
 async function createDeps(publish: (state: PipelineState) => void): Promise<PipelineDeps> {
+  const settings = await getSettings();
   return {
-    settings: await getSettings(),
-    api: await connect(),
+    settings,
+    api: createApiClient(settings),
     images: { toStorageWebp, toEditJpeg },
+    recordUsage,
     publish,
   };
 }
@@ -108,19 +112,9 @@ function isFatal(state: PipelineState): boolean {
 
 async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
   const state = await enqueue(async () => {
-    // The reader came back to this page: show the portrait again instead of painting another.
-    const painted = findUnsaved(input.novelKey, normalizeText(input.text));
-    if (painted?.status === "done") {
-      showRun(painted);
-      return painted;
-    }
     // Most paragraphs lead nowhere. Only a portrait or a failure may replace what is on screen.
-    // A character who is already bookmarked is mentioned when there is no portrait to replace.
     const deps = await createDeps((next) => {
-      const known = next.status === "skipped" && next.skip?.characterId !== undefined;
-      if (next.result || next.status === "error" || (known && !getSnapshot().current?.result)) {
-        showRun(next);
-      }
+      if (next.result || next.status === "error") showRun(next);
     });
     const result = await runPipeline(input, {}, deps);
     if (deps.settings.autoSave && result.status === "done" && result.result) {
@@ -232,6 +226,9 @@ function requireRun(runId: string): PipelineState {
 }
 
 async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
+  if (enabled && !(await getSettings()).proxyUrl) {
+    throw new Error("Enter your Worker proxy URL in Settings before turning on Auto-Scan.");
+  }
   const message: BackgroundToContentMessage = { type: "SET_AUTOSCAN", enabled };
   setAutoScan(
     tabId,
@@ -264,6 +261,9 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await run(input, { bypassChecks: true, forceNew: skip?.kind === "extract" });
       return null;
     }
+    case "SIMULATE_AUTOSCAN":
+      await run({ ...requireRun(message.runId).input, mode: "auto" }, { ignoreSeen: true });
+      return null;
     case "FORCE_NEW":
       await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
       return null;
@@ -300,6 +300,11 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       });
       return null;
     }
+    case "CLEAR_SEEN":
+      return clearSeen(message.novelKey);
+    case "CODEX_CHANGED":
+      patchState({ codexRevision: getSnapshot().codexRevision + 1 });
+      return null;
   }
 }
 

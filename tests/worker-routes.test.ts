@@ -1,7 +1,7 @@
-import type { ApiErrorBody, CharacterExtraction, PortraitQuota } from "@charviz/shared";
+import type { ApiErrorBody, CharacterExtraction } from "@charviz/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkerEnv } from "../apps/worker/src/env";
-import worker, { QuotaCounter } from "../apps/worker/src/index";
+import worker from "../apps/worker/src/index";
 
 const PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -26,32 +26,7 @@ const extraction: CharacterExtraction = {
 
 const fetchMock = vi.fn<typeof fetch>();
 const aiRun = vi.fn<WorkerEnv["AI"]["run"]>();
-/** The real counter over a Map, handling one request at a time as Cloudflare does. */
-function quotaNamespace(vars: Partial<WorkerEnv> = {}): WorkerEnv["QUOTA"] {
-  const data = new Map<string, unknown>();
-  const storage = {
-    get: async <T,>(key: string) => structuredClone(data.get(key)) as T | undefined,
-    put: async (key: string, value: unknown) => void data.set(key, structuredClone(value)),
-  };
-  const counter = new QuotaCounter({ storage }, vars as WorkerEnv);
-  let queue: Promise<unknown> = Promise.resolve();
-  return {
-    idFromName: (name) => name,
-    get: () => ({
-      fetch: (url, init) => {
-        const next = queue.then(() => counter.fetch(new Request(url, init)));
-        queue = next;
-        return next;
-      },
-    }),
-  };
-}
-const baseEnv: WorkerEnv = {
-  AI: { run: aiRun },
-  QUOTA: quotaNamespace({ PORTRAITS_PER_USER: "1000", PORTRAITS_PER_DAY: "1000" }),
-  SARVAM_API_KEY: "sk-test",
-  ALLOWED_ORIGIN: "*",
-};
+const baseEnv: WorkerEnv = { AI: { run: aiRun }, SARVAM_API_KEY: "sk-test", ALLOWED_ORIGIN: "*" };
 
 beforeEach(() => {
   vi.stubGlobal("fetch", fetchMock);
@@ -76,22 +51,10 @@ function post(path: string, body: unknown, env = baseEnv, headers: Record<string
   });
   return worker.fetch(request, env);
 }
-const ANA = "11111111-1111-4111-8111-111111111111";
-const BEN = "22222222-2222-4222-8222-222222222222";
-const as = (client?: string): Record<string, string> =>
-  client === undefined ? {} : { "x-charviz-client": client };
-
-function postForm(fields: Record<string, string | Blob>, env = baseEnv, client?: string) {
+function postForm(fields: Record<string, string | Blob>) {
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) form.append(key, value);
-  return worker.fetch(
-    new Request("https://proxy.test/render", { method: "POST", body: form, headers: as(client) }),
-    env,
-  );
-}
-async function quotaOf(client: string | undefined, env: WorkerEnv): Promise<PortraitQuota> {
-  const request = new Request("https://proxy.test/quota", { headers: as(client) });
-  return (await (await worker.fetch(request, env)).json()) as PortraitQuota;
+  return worker.fetch(new Request("https://proxy.test/render", { method: "POST", body: form }), baseEnv);
 }
 function sent(index = 0): { url: string; headers: Headers; body: Record<string, unknown> } {
   const [url, init] = fetchMock.mock.calls[index] as [string, RequestInit];
@@ -181,7 +144,7 @@ describe("auth and routing", () => {
     expect((await post("/gate", { text: "x".repeat(70_000) })).status).toBe(413);
   });
   it("explains a missing Sarvam key", async () => {
-    const response = await post("/gate", { text: "x" }, { AI: baseEnv.AI, QUOTA: baseEnv.QUOTA });
+    const response = await post("/gate", { text: "x" }, { AI: baseEnv.AI });
     expect(await errorOf(response)).toMatchObject({ code: "MISSING_SARVAM_KEY" });
   });
 });
@@ -409,18 +372,15 @@ describe("POST /render", () => {
     expect(await errorOf(response)).toMatchObject({ code: "CONTENT_FLAGGED", retryable: false });
     expect(aiRun).toHaveBeenCalledOnce();
   });
-  it("uses up everyone's portraits when Cloudflare's allowance runs out", async () => {
-    const env = { ...baseEnv, QUOTA: quotaNamespace() };
+  it("reports an exhausted Neuron allowance", async () => {
     aiRun.mockRejectedValue(
       new Error("4006: you have used up your daily free allocation of 10,000 neurons"),
     );
-    const response = await postForm({ prompt: "x" }, env);
-    expect(await errorOf(response)).toMatchObject({
-      code: "SERVICE_LIMIT_REACHED",
+    expect(await errorOf(await postForm({ prompt: "x" }))).toMatchObject({
+      code: "NEURON_QUOTA_EXCEEDED",
       retryable: false,
     });
     expect(aiRun).toHaveBeenCalledOnce();
-    expect(await quotaOf(BEN, env)).toMatchObject({ used: 0, left: 0 });
   });
   it("retries once when at capacity, with a fresh form", async () => {
     vi.useFakeTimers();
@@ -441,76 +401,5 @@ describe("POST /render", () => {
     expect((await errorOf(await postForm({ prompt: "x" }))).code).toBe("RENDER_BAD_RESPONSE");
     expect((await postForm({ prompt: "x", steps: "4" })).status).toBe(400);
     expect((await post("/render", { prompt: "x" })).status).toBe(415);
-  });
-});
-
-describe("daily portraits", () => {
-  const limited = (user: string, day: string): WorkerEnv => ({
-    ...baseEnv,
-    QUOTA: quotaNamespace({ PORTRAITS_PER_USER: user, PORTRAITS_PER_DAY: day }),
-  });
-  const paint = (env: WorkerEnv, client?: string) => postForm({ prompt: "x" }, env, client);
-  beforeEach(() => aiRun.mockResolvedValue({ image: PNG }));
-
-  it("counts each person separately and stops at their limit", async () => {
-    const env = limited("2", "10");
-    expect((await paint(env, ANA)).status).toBe(200);
-    expect(await quotaOf(ANA, env)).toMatchObject({ used: 1, limit: 2, left: 1 });
-    expect((await paint(env, ANA)).status).toBe(200);
-    const refused = await paint(env, ANA);
-    expect(refused.status).toBe(429);
-    expect(await errorOf(refused)).toMatchObject({ code: "DAILY_LIMIT_REACHED", retryable: false });
-    expect(aiRun).toHaveBeenCalledTimes(2);
-    expect(await quotaOf(BEN, env)).toMatchObject({ used: 0, left: 2 });
-  });
-  it("stops everyone at the daily total and shows what is really left", async () => {
-    const env = limited("3", "4");
-    for (let i = 0; i < 3; i += 1) await paint(env, ANA);
-    expect(await quotaOf(BEN, env)).toMatchObject({ used: 0, limit: 3, left: 1 });
-    expect((await paint(env, BEN)).status).toBe(200);
-    expect(await errorOf(await paint(env, BEN))).toMatchObject({ code: "SERVICE_LIMIT_REACHED" });
-  });
-  it("never goes over when requests arrive together", async () => {
-    const env = limited("3", "100");
-    const all = await Promise.all(Array.from({ length: 8 }, () => paint(env, ANA)));
-    expect(all.filter((response) => response.status === 200)).toHaveLength(3);
-    expect(aiRun).toHaveBeenCalledTimes(3);
-  });
-  it("gives a portrait back when it fails, and does not count bad requests", async () => {
-    const env = limited("2", "10");
-    aiRun.mockRejectedValueOnce(new Error("3030: Your output has been flagged."));
-    expect((await paint(env, ANA)).status).toBe(422);
-    expect((await postForm({}, env, ANA)).status).toBe(400);
-    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, left: 2 });
-  });
-  it("spends nothing on Sarvam once the portraits are gone", async () => {
-    const env = limited("0", "10");
-    const extract = { passage: "x", artStyle: "ink", matchedProfiles: [] };
-    for (const [path, body] of [
-      ["/gate", { text: "x" }],
-      ["/embed", { text: "x" }],
-      ["/extract", extract],
-    ] as const) {
-      expect((await post(path, body, env)).status).toBe(429);
-    }
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-  it("starts again at 00:00 UTC", async () => {
-    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 0, 1, 23, 59) });
-    const env = limited("1", "1");
-    await paint(env, ANA);
-    expect(await quotaOf(ANA, env)).toMatchObject({ left: 0, resetsAt: Date.UTC(2026, 0, 2) });
-    vi.setSystemTime(Date.UTC(2026, 0, 2));
-    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, left: 1 });
-  });
-  it("puts installs without a valid id on one shared allowance", async () => {
-    const env = limited("1", "10");
-    await paint(env);
-    expect((await paint(env, "__proto__")).status).toBe(429);
-    expect((await paint(env, ANA)).status).toBe(200);
-  });
-  it("uses the default limits when none are set", async () => {
-    const env = { ...baseEnv, QUOTA: quotaNamespace() };
-    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 10, left: 10 });
   });
 });

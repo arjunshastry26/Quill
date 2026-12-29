@@ -48,15 +48,20 @@ export async function putSeen(record: SeenParagraphRecord): Promise<void> {
   await (await db()).put("seen_paragraphs", record);
 }
 
-/** Removes a novel's cache entries that point at `characterId`. */
-async function clearSeen(novelKey: string, characterId: string): Promise<void> {
+/** Removes a novel's cache entries, or only those that point at `characterId`. */
+export async function clearSeen(novelKey: string, characterId?: string): Promise<number> {
   const tx = (await db()).transaction("seen_paragraphs", "readwrite");
+  let removed = 0;
   let cursor = await tx.store.index("by_novel").openCursor(novelKey);
   while (cursor) {
-    if (cursor.value.characterId === characterId) await cursor.delete();
+    if (characterId === undefined || cursor.value.characterId === characterId) {
+      await cursor.delete();
+      removed += 1;
+    }
     cursor = await cursor.continue();
   }
   await tx.done;
+  return removed;
 }
 
 export async function getCharacter(id: string): Promise<CharacterRecord | undefined> {

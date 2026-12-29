@@ -55,8 +55,8 @@ function toRenderError(error: unknown): ApiError {
   if (code === 4006 || code === 3036 || /daily free allocation/i.test(message)) {
     return new ApiError(
       429,
-      "SERVICE_LIMIT_REACHED",
-      "CharViz has painted all its portraits for today. They reset at 00:00 UTC.",
+      "NEURON_QUOTA_EXCEEDED",
+      "The daily Workers AI Neuron allowance is used up. It resets at 00:00 UTC.",
     );
   }
   if (code === 3040 || /capacity|rate limit|too many requests/i.test(message)) {

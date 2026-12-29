@@ -135,7 +135,7 @@ export function CodexTab(props: {
     );
   }, [revision]);
 
-  if (failed) return <p role="alert">Could not open your bookmarks. Reopen this panel.</p>;
+  if (failed) return <p role="alert">Could not open the Codex database. Reopen this panel.</p>;
   if (!characters) return <p className="text-soft">Loading…</p>;
 
   const novels = [...new Set([novelKey, ...characters.map((entry) => entry.novelKey)])].filter(

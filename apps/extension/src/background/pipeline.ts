@@ -36,6 +36,7 @@ import { ApiClientError } from "../lib/apiClient";
 import type { CharvizApi } from "../lib/apiClient";
 import { normalizeText, sha256Hex, shouldSkipParagraph } from "../lib/filter";
 import { base64ToBlob, blobToDataUrl, dataUrlToBlob } from "../lib/image";
+import type { UsageDelta } from "../lib/usage";
 
 export interface PipelineDeps {
   api: CharvizApi;
@@ -44,6 +45,7 @@ export interface PipelineDeps {
     toStorageWebp(blob: Blob): Promise<Blob>;
     toEditJpeg(blob: Blob): Promise<Blob>;
   };
+  recordUsage(delta: UsageDelta): Promise<void>;
   /** Called with a new immutable state after every step. */
   publish(state: PipelineState): void;
 }
@@ -51,6 +53,8 @@ export interface PipelineDeps {
 export interface RunOptions {
   /** Skips the local filter, seen cache, Prism gate and duplicate check. */
   bypassChecks?: boolean;
+  /** Checks the passage even if it was handled before. */
+  ignoreSeen?: boolean;
   /** Ignores matching characters and requires a new one. */
   forceNew?: boolean;
   /** A character whose portrait must be used as the edit reference. */
@@ -223,6 +227,7 @@ async function renderInto(
     seed: result.seed,
     inputImage,
   });
+  await deps.recordUsage({ neurons: response.estimatedNeurons });
   const webp = await deps.images.toStorageWebp(
     base64ToBlob(response.imageBase64, response.mimeType),
   );
@@ -272,10 +277,10 @@ async function checkPassage(run: Run, options: RunOptions): Promise<void> {
   if (verdict.skip) {
     throw new SkipRun({ kind: "filter", message: verdict.reason, canOverride: true });
   }
-  const seen = await getSeen(seenKey(input.novelKey, await sha256Hex(input.text)));
-  // A portrait that was never bookmarked is gone by now, so the paragraph deserves a new one.
-  const lost = seen?.outcome === "visualized" && seen.characterId === undefined;
-  if (seen && !lost) {
+  const seen = options.ignoreSeen
+    ? undefined
+    : await getSeen(seenKey(input.novelKey, await sha256Hex(input.text)));
+  if (seen) {
     throw new SkipRun({
       kind: "seen",
       message: SEEN_MESSAGES[seen.outcome],
@@ -294,6 +299,7 @@ async function runGate(run: Run, deps: PipelineDeps, options: RunOptions): Promi
   }
   run.step("gate", "running");
   const gate = await deps.api.gate(input.text);
+  await deps.recordUsage({ prismInputTokens: gate.usage.input_tokens });
   const decision = evaluateGate(gate.answers, deps.settings);
   if (!decision.pass) {
     await markSeen(input, "skipped_gate");
@@ -310,6 +316,7 @@ async function findCandidates(
   const { input } = run.state;
   run.step("embed", "running");
   const response = await deps.api.embed(input.text);
+  await deps.recordUsage({ embedInputTokens: response.usage.prompt_tokens });
   const embedding = toEmbedding(response.embedding);
   const characters = await getCharactersByNovel(input.novelKey);
 
@@ -319,7 +326,7 @@ async function findCandidates(
       await markSeen(input, "duplicate", closest.character.id);
       throw new SkipRun({
         kind: "duplicate",
-        message: `This describes ${closest.character.name} the way you already bookmarked them`,
+        message: `Duplicate of ${closest.character.name} (sim ${closest.similarity.toFixed(2)})`,
         characterId: closest.character.id,
         canOverride: true,
       });
@@ -351,13 +358,14 @@ async function extract(
 ): Promise<PipelineResult> {
   const { input } = run.state;
   run.step("extract", "running");
-  const { data } = await deps.api.extract({
+  const { data, usage } = await deps.api.extract({
     passage: input.text,
     context: input.context.slice(0, MAX_CONTEXT_CHARS),
     artStyle: ART_STYLES[deps.settings.artStyle].directive,
     matchedProfiles: candidates.map(({ id, name, traits }) => ({ id, name, traits })),
     forceNew: options.forceNew === true,
   });
+  await deps.recordUsage({ chat: usage });
 
   if (data.mode === "skip") {
     if (input.mode === "auto") await markSeen(input, "skipped_extract");

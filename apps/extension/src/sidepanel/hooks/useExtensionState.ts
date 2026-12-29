@@ -3,14 +3,14 @@ import type {
   ExtensionSnapshot,
   MessageReply,
   PanelMessage,
-  PortraitQuota,
   PortMessage,
   Settings,
+  UsageTotals,
 } from "@charviz/shared";
 import { useCallback, useEffect, useState } from "react";
-import { connect } from "../../lib/connection";
 import { resolveNovelKey } from "../../lib/filter";
-import { getSettings, updateSettings } from "../../lib/settings";
+import { SETTINGS_KEY, normalizeSettings, updateSettings } from "../../lib/settings";
+import { USAGE_KEY, currentUsage } from "../../lib/usage";
 
 export interface ActiveTab {
   id: number;
@@ -20,8 +20,7 @@ export interface ActiveTab {
 export interface ExtensionState {
   snapshot: ExtensionSnapshot | null;
   settings: Settings;
-  /** Null until it has loaded. */
-  quota: PortraitQuota | null;
+  usage: UsageTotals;
   tab: ActiveTab | null;
   novelKey: string;
   /** The last command that failed, for the banner. */
@@ -32,10 +31,11 @@ export interface ExtensionState {
   saveSettings(patch: Partial<Settings>): void;
 }
 
-async function sendCommand(message: PanelMessage): Promise<void> {
-  const reply = (await chrome.runtime.sendMessage(message)) as MessageReply<unknown> | undefined;
+export async function sendCommand<T>(message: PanelMessage): Promise<T> {
+  const reply = (await chrome.runtime.sendMessage(message)) as MessageReply<T> | undefined;
   if (!reply) throw new Error("The extension background did not answer. Try again.");
   if (!reply.ok) throw new Error(reply.error);
+  return reply.value;
 }
 
 function useSnapshot(): ExtensionSnapshot | null {
@@ -62,44 +62,26 @@ function useSnapshot(): ExtensionSnapshot | null {
   return snapshot;
 }
 
-function useSettings(): Settings {
+function useStored(): { settings: Settings; usage: UsageTotals } {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
+  const [usage, setUsage] = useState(() => currentUsage(undefined));
   useEffect(() => {
-    const refresh = () => void getSettings().then(setSettings).catch(console.error);
+    const load = async () => {
+      const stored = await chrome.storage.local.get([SETTINGS_KEY, USAGE_KEY]);
+      setSettings(normalizeSettings(stored[SETTINGS_KEY]));
+      setUsage(currentUsage(stored[USAGE_KEY]));
+    };
+    const refresh = () => void load().catch(console.error);
     refresh();
     chrome.storage.local.onChanged.addListener(refresh);
-    return () => chrome.storage.local.onChanged.removeListener(refresh);
-  }, []);
-  return settings;
-}
-
-const QUOTA_REFRESH_MS = 5 * 60_000;
-
-/** Today's portraits. Loads again whenever `trigger` changes, every five minutes and at the reset. */
-function useQuota(trigger: string): PortraitQuota | null {
-  const [quota, setQuota] = useState<PortraitQuota | null>(null);
-  useEffect(() => {
-    let timer = 0;
-    let closed = false;
-    const load = async () => {
-      let wait = QUOTA_REFRESH_MS;
-      try {
-        const next = await (await connect()).quota();
-        if (closed) return;
-        setQuota(next);
-        wait = Math.min(wait, Math.max(1_000, next.resetsAt - Date.now() + 1_000));
-      } catch {
-        // Offline. Keep the last known numbers; a portrait request reports the problem itself.
-      }
-      if (!closed) timer = window.setTimeout(() => void load(), wait);
-    };
-    void load();
+    // Catches the 00:00 UTC reset while the panel stays open.
+    const timer = window.setInterval(refresh, 60_000);
     return () => {
-      closed = true;
-      clearTimeout(timer);
+      chrome.storage.local.onChanged.removeListener(refresh);
+      clearInterval(timer);
     };
-  }, [trigger]);
-  return quota;
+  }, []);
+  return { settings, usage };
 }
 
 function useActiveTab(): ActiveTab | null {
@@ -127,9 +109,7 @@ function useActiveTab(): ActiveTab | null {
 
 export function useExtensionState(): ExtensionState {
   const snapshot = useSnapshot();
-  const settings = useSettings();
-  const run = snapshot?.current;
-  const quota = useQuota(`${run?.runId}:${run?.status}`);
+  const { settings, usage } = useStored();
   const tab = useActiveTab();
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -158,7 +138,7 @@ export function useExtensionState(): ExtensionState {
   return {
     snapshot,
     settings,
-    quota,
+    usage,
     tab,
     novelKey: tab ? resolveNovelKey(tab.url, settings.novelOverrides) : "",
     notice,

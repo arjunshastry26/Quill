@@ -37,16 +37,22 @@ export const MAX_PREVIOUS_PORTRAITS = 2;
 
 export const TIMEOUTS_MS = { gate: 15_000, embed: 15_000, extract: 30_000, render: 45_000 } as const;
 
-/* ---------- Daily limits and image cost ---------- */
+/* ---------- Pricing ---------- */
 
-/** Used when the Worker has no PORTRAITS_PER_USER or PORTRAITS_PER_DAY variable. */
-export const DEFAULT_PORTRAITS_PER_USER = 10;
-export const DEFAULT_PORTRAITS_PER_DAY = 75;
-
+export const DAILY_FREE_NEURONS = 10_000;
 /** 1 MP output; four 512x512 tiles. */
 export const NEURONS_PER_OUTPUT_TILE = 26.05;
 /** Cost of one 1 MP reference image. */
 export const NEURONS_PER_INPUT_IMAGE = 21.48;
+
+/** Introductory 2026 rates in INR per one million tokens, excluding GST. */
+export const SARVAM_INR_PER_MILLION = {
+  prismInput: 4,
+  embedInput: 2,
+  chatInput: 10,
+  chatCachedInput: 0.25,
+  chatOutput: 25,
+} as const;
 
 /* ---------- Embedding prefixes ---------- */
 
@@ -99,6 +105,8 @@ export const ART_STYLES: Record<ArtStyleId, { label: string; directive: string }
 /* ---------- Settings ---------- */
 
 export const DEFAULT_SETTINGS: Settings = {
+  proxyUrl: "",
+  proxyToken: "",
   artStyle: "illustrated_fantasy",
   autoSave: false,
   theme: "dark",
