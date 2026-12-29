@@ -2,6 +2,7 @@ import { MAX_INPUT_IMAGE_BYTES } from "@charviz/shared";
 import type { HealthResponse } from "@charviz/shared";
 import type { z } from "zod";
 import type { WorkerEnv } from "./env";
+import { readQuota, requireQuota, withPortrait } from "./quota";
 import { renderPortrait } from "./render";
 import {
   embedRequestSchema,
@@ -14,6 +15,8 @@ import { ApiError, errorResponse, jsonResponse, requestId, safeEqual } from "./u
 
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_FORM_BYTES = MAX_INPUT_IMAGE_BYTES + 64 * 1024;
+
+export { QuotaCounter } from "./quota";
 
 type Handler = (request: Request, env: WorkerEnv) => Promise<unknown>;
 
@@ -123,12 +126,16 @@ const POST_ROUTES: Record<string, Handler> = {
   },
   "/embed": async (request, env) => {
     const { text, prefixMode } = validate(embedRequestSchema, await readJson(request));
+    // Every portrait starts here, so stop before the costlier steps when none are left.
+    await requireQuota(request, env);
     return embedText(env, text, prefixMode);
   },
   "/extract": async (request, env) =>
     extractCharacter(env, validate(extractRequestSchema, await readJson(request))),
-  "/render": async (request, env) =>
-    renderPortrait(env, validate(renderRequestSchema, await readForm(request))),
+  "/render": async (request, env) => {
+    const body = validate(renderRequestSchema, await readForm(request));
+    return withPortrait(request, env, () => renderPortrait(env, body));
+  },
 };
 
 function health(env: WorkerEnv): HealthResponse {
@@ -154,6 +161,9 @@ async function route(
     throw new ApiError(403, "ORIGIN_NOT_ALLOWED", "This origin is not in ALLOWED_ORIGIN.");
   }
   requireAuth(request, env);
+  if (request.method === "GET" && path === "/quota") {
+    return jsonResponse(await readQuota(request, env));
+  }
 
   const handler = Object.hasOwn(POST_ROUTES, path) ? POST_ROUTES[path] : undefined;
   if (!handler) throw new ApiError(404, "NOT_FOUND", "Unknown route.");

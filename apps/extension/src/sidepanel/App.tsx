@@ -54,7 +54,6 @@ export function App() {
           <PreviewTab
             state={state}
             onOpenCharacter={openCharacter}
-            onOpenSettings={() => setActiveTab("Settings")}
           />
         )}
         {activeTab === "Codex" && (

@@ -21,13 +21,14 @@ import {
   getCharactersByNovel,
 } from "../db/charvizDb";
 import { createApiClient } from "../lib/apiClient";
-import { resolveNovelKey } from "../lib/filter";
+import { getClientId } from "../lib/clientId";
+import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
 import { recordUsage } from "../lib/usage";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
-import { findRun, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
+import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
 
 const MENU_ID = "charviz-visualize";
 
@@ -53,7 +54,7 @@ async function createDeps(publish: (state: PipelineState) => void): Promise<Pipe
   const settings = await getSettings();
   return {
     settings,
-    api: createApiClient(settings),
+    api: createApiClient({ ...settings, clientId: await getClientId() }),
     images: { toStorageWebp, toEditJpeg },
     recordUsage,
     publish,
@@ -112,6 +113,12 @@ function isFatal(state: PipelineState): boolean {
 
 async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
   const state = await enqueue(async () => {
+    // Show a portrait that is still waiting to be bookmarked instead of painting it again.
+    const painted = findUnsaved(input.novelKey, normalizeText(input.text));
+    if (painted?.status === "done") {
+      showRun(painted);
+      return painted;
+    }
     // Most paragraphs lead nowhere. Only a portrait or a failure may replace what is on screen.
     const deps = await createDeps((next) => {
       if (next.result || next.status === "error") showRun(next);
@@ -230,6 +237,11 @@ async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
     throw new Error("Enter your Worker proxy URL in Settings before turning on Auto-Scan.");
   }
   const message: BackgroundToContentMessage = { type: "SET_AUTOSCAN", enabled };
+  if (enabled) {
+    // Switching on means "look at this page", so earlier verdicts on this novel are dropped.
+    const { url = "" } = await chrome.tabs.get(tabId);
+    await clearSeen(resolveNovelKey(url, (await getSettings()).novelOverrides));
+  }
   setAutoScan(
     tabId,
     enabled ? { enabled, scanned: 0, skipped: 0, queued: 0, readable: true } : null,

@@ -134,6 +134,16 @@ export interface RenderResponse {
   estimatedNeurons: number;
 }
 
+/** One person's portraits for the current UTC day. */
+export interface PortraitQuota {
+  used: number;
+  limit: number;
+  /** Can be lower than `limit - used` when everyone together is close to the daily total. */
+  left: number;
+  /** Milliseconds since the epoch. */
+  resetsAt: number;
+}
+
 export interface HealthResponse {
   ok: boolean;
   service: string;

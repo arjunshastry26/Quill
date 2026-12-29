@@ -48,6 +48,7 @@ Both end up in **Bookmarks** with their portrait, traits, chapter and original q
 - **Auto-Scan.** Let CharViz check paragraphs as you read, even on sites that block selecting text. It skips dialogue, site navigation and descriptions it has already seen.
 - **Bookmarks for every novel.** Search by name or trait, reopen the source page, or download a portrait.
 - **You have the last word.** **Regenerate** a portrait you don't like, or press **Force New Character** if it matched the wrong person.
+- **A fair daily limit.** Everyone gets 10 portraits a day, and a bar shows how many are left.
 - **Five art styles.** Illustrated fantasy, anime / manhwa, digital painting, comic ink and charcoal sketch.
 
 ## How it works
@@ -76,7 +77,7 @@ The extension never holds your Sarvam key. It talks to a small Cloudflare Worker
 
 ### Privacy
 
-Your bookmarks, portraits and settings are stored in your browser. When a passage is processed, it goes through your Worker to Sarvam with a little surrounding text. The image prompt goes to Cloudflare, along with the saved portrait if one is being edited.
+Your bookmarks, portraits and settings are stored in your browser. When a passage is processed, it goes through your Worker to Sarvam with a little surrounding text. The image prompt goes to Cloudflare, along with the saved portrait if one is being edited. A random install ID goes with each request, only to count daily portraits.
 
 ## Get started
 
@@ -114,7 +115,11 @@ Leave it running. Images are generated on your Cloudflare account even during de
 
 **4. Build and load the extension**
 
-In a second terminal:
+In a second terminal, choose the Worker this build talks to. The example file points at the one you just started:
+
+```bash
+cp apps/extension/.env.example apps/extension/.env
+```
 
 ```bash
 npm run build -w apps/extension
@@ -122,7 +127,7 @@ npm run build -w apps/extension
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
 2. Click **Load unpacked** and choose `apps/extension/dist`.
-3. Open CharViz, go to **Settings**, enter `http://localhost:8787` and press **Test Connection**.
+3. Open CharViz from the toolbar and press **Test with Ethan sample**.
 
 **5. Recreate the demo**
 
@@ -141,17 +146,24 @@ npx wrangler secret put SARVAM_API_KEY
 ```
 
 ```bash
-npx wrangler secret put PROXY_TOKEN
-```
-
-```bash
 npx wrangler deploy
 ```
 
-Then enter the deployed URL and the same token in the extension's **Settings**.
+Then set `VITE_PROXY_URL` in `apps/extension/.env` to the deployed URL and build the extension again. People who install that build have nothing to set up.
+
+### Daily limits
+
+The Worker counts portraits and refuses more once a limit is reached. Both limits are in `apps/worker/wrangler.jsonc`, and changing them takes another `npx wrangler deploy`:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORTRAITS_PER_USER` | 10 | Portraits per install per day |
+| `PORTRAITS_PER_DAY` | 75 | Portraits per day for everyone together, to stay inside Cloudflare's free allowance |
+
+Both reset at 00:00 UTC (5:30 am in India). A portrait that fails is not counted.
 
 > [!IMPORTANT]
-> Use a long random string for `PROXY_TOKEN`. Without one, anyone who finds the URL can spend your credits.
+> The limits cap images, not the Sarvam text checks before them. For a private build, also set a `PROXY_TOKEN` secret on the Worker and the same value as `VITE_PROXY_TOKEN`. In a public build anyone can read that token.
 
 To block other websites as well, set `ALLOWED_ORIGIN` in `apps/worker/wrangler.jsonc` to `chrome-extension://YOUR_EXTENSION_ID` and deploy again. The ID is shown on `chrome://extensions`.
 
@@ -160,7 +172,7 @@ To block other websites as well, set `ALLOWED_ORIGIN` in `apps/worker/wrangler.j
 - **Images:** a new portrait uses about 104 Neurons and an edit about 126. Cloudflare's free 10,000 a day covers roughly 80 to 95 images.
 - **Text:** Sarvam bills by the token. Auto-Scan runs the low-cost Prism check first, so most paragraphs go no further.
 
-**Settings** shows a running estimate of both. Your Cloudflare and Sarvam dashboards have the exact figures.
+Your Cloudflare and Sarvam dashboards have the exact figures.
 
 ## Project structure
 
@@ -184,8 +196,8 @@ npm run typecheck && npm test && npm run build
 
 | Problem | What to do |
 | --- | --- |
-| Sarvam rejected the API key (403) | Check `SARVAM_API_KEY` in `.dev.vars`, or set the secret again if the Worker is deployed. |
-| CharViz can't reach the Worker | Make sure step 3 is still running and the URL in **Settings** is right. |
+| "Something went wrong" | The code in brackets says what failed, and the Worker's log has the details (`npx wrangler tail` if it is deployed). If Sarvam rejected the key, check `SARVAM_API_KEY` in `.dev.vars`, or set the secret again if the Worker is deployed. |
+| CharViz can't reach the Worker | Make sure step 3 is still running and `VITE_PROXY_URL` is right, then rebuild the extension. |
 | Output was flagged | Cloudflare's safety filter stopped the image. Press **Regenerate**, or highlight a different part of the passage. |
 | No **Visualize** button | Refresh pages that were open before you loaded the extension. It doesn't run on `file://` pages. |
 | An outfit change drew a new person | Bookmark the first portrait before you highlight the change. |

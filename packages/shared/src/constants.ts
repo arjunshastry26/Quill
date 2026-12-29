@@ -37,6 +37,12 @@ export const MAX_PREVIOUS_PORTRAITS = 2;
 
 export const TIMEOUTS_MS = { gate: 15_000, embed: 15_000, extract: 30_000, render: 45_000 } as const;
 
+/* ---------- Daily limits ---------- */
+
+/** Used when the Worker has no PORTRAITS_PER_USER or PORTRAITS_PER_DAY variable. */
+export const DEFAULT_PORTRAITS_PER_USER = 10;
+export const DEFAULT_PORTRAITS_PER_DAY = 75;
+
 /* ---------- Pricing ---------- */
 
 export const DAILY_FREE_NEURONS = 10_000;

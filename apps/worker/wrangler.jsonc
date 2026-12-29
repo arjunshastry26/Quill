@@ -8,8 +8,16 @@
     "binding": "AI",
     "remote": true
   },
+  "durable_objects": {
+    "bindings": [{ "name": "QUOTA", "class_name": "QuotaCounter" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["QuotaCounter"] }],
   // Secrets (SARVAM_API_KEY, PROXY_TOKEN) are set with `wrangler secret put`, never here.
   "vars": {
+    // Portraits per person and for everyone together. Both reset at 00:00 UTC. Cloudflare's free
+    // allowance covers about 79 to 95 portraits a day.
+    "PORTRAITS_PER_USER": "10",
+    "PORTRAITS_PER_DAY": "75",
     "ALLOWED_ORIGIN": "*",
     "SARVAM_CHAT_URL": "https://api.sarvam.ai/v2/chat/completions"
   }

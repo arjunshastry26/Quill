@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { setNovelOverride } from "../../lib/settings";
 import type { ExtensionState } from "../hooks/useExtensionState";
+import { QuotaBar } from "./QuotaBar";
 
 const TABS = ["Preview", "Codex", "Settings"] as const;
 export type TabName = (typeof TABS)[number];
@@ -52,7 +53,7 @@ export function Header(props: {
   activeTab: TabName;
   onSelectTab(tab: TabName): void;
 }) {
-  const { tab, novelKey, snapshot, command } = props.state;
+  const { tab, novelKey, snapshot, quota, command } = props.state;
   const stats = tab ? snapshot?.autoScan[tab.id] : undefined;
   const enabled = stats?.enabled ?? false;
 
@@ -65,8 +66,7 @@ export function Header(props: {
         <div className="flex items-center gap-2">
           {stats && (
             <span className="text-xs text-soft tabular-nums">
-              {stats.scanned} scanned, {stats.skipped} skipped
-              {stats.queued > 0 && `, ${stats.queued} waiting`}
+              {stats.scanned} {stats.scanned === 1 ? "paragraph" : "paragraphs"} checked
             </span>
           )}
           <button
@@ -96,6 +96,7 @@ export function Header(props: {
           <p className="py-1 text-soft">Open a novel chapter to begin.</p>
         )}
       </div>
+      {quota && <QuotaBar quota={quota} />}
       <nav className="mt-2 flex gap-4" aria-label="Sections">
         {TABS.map((name) => (
           <button

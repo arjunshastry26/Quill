@@ -3,14 +3,15 @@ import type {
   ExtensionSnapshot,
   MessageReply,
   PanelMessage,
+  PortraitQuota,
   PortMessage,
   Settings,
-  UsageTotals,
 } from "@charviz/shared";
 import { useCallback, useEffect, useState } from "react";
+import { createApiClient } from "../../lib/apiClient";
+import { getClientId } from "../../lib/clientId";
 import { resolveNovelKey } from "../../lib/filter";
-import { SETTINGS_KEY, normalizeSettings, updateSettings } from "../../lib/settings";
-import { USAGE_KEY, currentUsage } from "../../lib/usage";
+import { getSettings, updateSettings } from "../../lib/settings";
 
 export interface ActiveTab {
   id: number;
@@ -20,7 +21,8 @@ export interface ActiveTab {
 export interface ExtensionState {
   snapshot: ExtensionSnapshot | null;
   settings: Settings;
-  usage: UsageTotals;
+  /** Null until it has loaded. */
+  quota: PortraitQuota | null;
   tab: ActiveTab | null;
   novelKey: string;
   /** The last command that failed, for the banner. */
@@ -62,26 +64,48 @@ function useSnapshot(): ExtensionSnapshot | null {
   return snapshot;
 }
 
-function useStored(): { settings: Settings; usage: UsageTotals } {
+function useSettings(): Settings {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
-  const [usage, setUsage] = useState(() => currentUsage(undefined));
   useEffect(() => {
-    const load = async () => {
-      const stored = await chrome.storage.local.get([SETTINGS_KEY, USAGE_KEY]);
-      setSettings(normalizeSettings(stored[SETTINGS_KEY]));
-      setUsage(currentUsage(stored[USAGE_KEY]));
-    };
-    const refresh = () => void load().catch(console.error);
+    const refresh = () => void getSettings().then(setSettings).catch(console.error);
     refresh();
     chrome.storage.local.onChanged.addListener(refresh);
-    // Catches the 00:00 UTC reset while the panel stays open.
-    const timer = window.setInterval(refresh, 60_000);
-    return () => {
-      chrome.storage.local.onChanged.removeListener(refresh);
-      clearInterval(timer);
-    };
+    return () => chrome.storage.local.onChanged.removeListener(refresh);
   }, []);
-  return { settings, usage };
+  return settings;
+}
+
+const QUOTA_REFRESH_MS = 5 * 60_000;
+
+async function loadQuota(): Promise<PortraitQuota> {
+  return createApiClient({ ...(await getSettings()), clientId: await getClientId() }).quota();
+}
+
+/** Today's portraits. Loads again whenever `trigger` changes, every five minutes and at the reset. */
+function useQuota(trigger: string): PortraitQuota | null {
+  const [quota, setQuota] = useState<PortraitQuota | null>(null);
+  useEffect(() => {
+    let timer = 0;
+    let closed = false;
+    const load = async () => {
+      let wait = QUOTA_REFRESH_MS;
+      try {
+        const next = await loadQuota();
+        if (closed) return;
+        setQuota(next);
+        wait = Math.min(wait, Math.max(1_000, next.resetsAt - Date.now() + 1_000));
+      } catch {
+        // Offline, or a Worker without limits. The bar is only information, so nothing else stops.
+      }
+      if (!closed) timer = window.setTimeout(() => void load(), wait);
+    };
+    void load();
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+    };
+  }, [trigger]);
+  return quota;
 }
 
 function useActiveTab(): ActiveTab | null {
@@ -109,7 +133,9 @@ function useActiveTab(): ActiveTab | null {
 
 export function useExtensionState(): ExtensionState {
   const snapshot = useSnapshot();
-  const { settings, usage } = useStored();
+  const settings = useSettings();
+  const run = snapshot?.current;
+  const quota = useQuota(`${run?.runId}:${run?.status}`);
   const tab = useActiveTab();
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -138,7 +164,7 @@ export function useExtensionState(): ExtensionState {
   return {
     snapshot,
     settings,
-    usage,
+    quota,
     tab,
     novelKey: tab ? resolveNovelKey(tab.url, settings.novelOverrides) : "",
     notice,

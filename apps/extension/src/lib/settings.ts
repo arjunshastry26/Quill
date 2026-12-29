@@ -16,8 +16,11 @@ const THRESHOLD_MAX: Record<keyof Thresholds, number> = {
 export function normalizeSettings(stored: unknown): Settings {
   const raw = (typeof stored === "object" && stored !== null ? stored : {}) as Partial<Settings>;
   const settings: Settings = { ...DEFAULT_SETTINGS };
-  if (typeof raw.proxyUrl === "string") settings.proxyUrl = raw.proxyUrl.trim();
+  // An address saved by an earlier version still wins over the one built in.
+  const savedUrl = typeof raw.proxyUrl === "string" ? raw.proxyUrl.trim() : "";
+  settings.proxyUrl = savedUrl || (import.meta.env.VITE_PROXY_URL ?? settings.proxyUrl);
   if (typeof raw.proxyToken === "string") settings.proxyToken = raw.proxyToken.trim();
+  settings.proxyToken ||= import.meta.env.VITE_PROXY_TOKEN ?? "";
   if (raw.artStyle && Object.hasOwn(ART_STYLES, raw.artStyle)) settings.artStyle = raw.artStyle;
   if (typeof raw.autoSave === "boolean") settings.autoSave = raw.autoSave;
   if (raw.theme === "light") settings.theme = "light";

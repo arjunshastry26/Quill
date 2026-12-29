@@ -68,6 +68,14 @@ export function findRun(runId: string): PipelineState | undefined {
   return current?.runId === runId ? current : history.find((entry) => entry.runId === runId);
 }
 
+/** Finds an unsaved portrait that was already painted for this passage. */
+export function findUnsaved(novelKey: string, text: string): PipelineState | undefined {
+  const { current, history } = snapshot;
+  return [current, ...history]
+    .filter(isUnsaved)
+    .find(({ input }) => input.novelKey === novelKey && input.text === text);
+}
+
 /** Shows a run in the panel. An unsaved portrait that it replaces moves to the history. */
 export function showRun(state: PipelineState): void {
   const { current, history } = snapshot;
