@@ -5,6 +5,7 @@ import type {
   ExtractResponse,
   GateResponse,
   HealthResponse,
+  PortraitQuota,
   RenderRequest,
   RenderResponse,
 } from "@charviz/shared";
@@ -23,6 +24,7 @@ export class ApiClientError extends Error {
 
 export interface CharvizApi {
   health(): Promise<HealthResponse>;
+  quota(): Promise<PortraitQuota>;
   gate(text: string): Promise<GateResponse>;
   embed(text: string): Promise<EmbedResponse>;
   extract(request: ExtractRequest): Promise<ExtractResponse>;
@@ -32,11 +34,26 @@ export interface CharvizApi {
 /** The Worker may retry an upstream call once, so each limit covers two attempts and a pause. */
 const CLIENT_TIMEOUTS_MS = {
   health: 10_000,
+  quota: 10_000,
   gate: 35_000,
   embed: 35_000,
   extract: 65_000,
   render: 95_000,
 };
+
+/** What the reader sees, by error code. The Worker's own wording is for whoever runs it. */
+const MESSAGES: Record<string, string> = {
+  CONTENT_FLAGGED:
+    "The image was blocked by a safety filter. Edit the image prompt below, or highlight a different part of the passage.",
+  RENDER_BUSY: "CharViz is busy right now. Try again in a moment.",
+  UPSTREAM_TIMEOUT: "This took too long. Try again.",
+  INVALID_REQUEST: "CharViz could not read this passage. Try highlighting a different part.",
+};
+
+function readerMessage({ code, error }: ApiErrorBody): string {
+  if (code.endsWith("_LIMIT_REACHED")) return error;
+  return MESSAGES[code] ?? `Something went wrong. Try again in a moment. (${code})`;
+}
 
 function baseUrl(proxyUrl: string): string {
   const trimmed = proxyUrl.trim().replace(/\/+$/, "");
@@ -62,9 +79,13 @@ function isErrorBody(value: unknown): value is ApiErrorBody {
   return typeof body?.error === "string" && typeof body.code === "string";
 }
 
-export function createApiClient(config: { proxyUrl: string; proxyToken: string }): CharvizApi {
+export function createApiClient(config: {
+  proxyUrl: string;
+  proxyToken: string;
+  clientId: string;
+}): CharvizApi {
   async function call<T>(path: string, timeoutMs: number, init: RequestInit): Promise<T> {
-    const url = baseUrl(config.proxyUrl) + path;
+    const url = `${baseUrl(config.proxyUrl)}${path}?client=${config.clientId}`;
     const headers = new Headers(init.headers);
     if (config.proxyToken) headers.set("authorization", `Bearer ${config.proxyToken}`);
 
@@ -75,10 +96,10 @@ export function createApiClient(config: { proxyUrl: string; proxyToken: string }
       raw = await response.text();
     } catch (error) {
       if (error instanceof DOMException && error.name === "TimeoutError") {
-        throw new ApiClientError("The Worker took too long to respond.", "PROXY_TIMEOUT", true);
+        throw new ApiClientError("This took too long. Try again.", "PROXY_TIMEOUT", true);
       }
       throw new ApiClientError(
-        `Could not reach the Worker at ${baseUrl(config.proxyUrl)}. Check the URL in Settings and that the Worker is running.`,
+        "Could not reach CharViz. Check your internet connection and try again.",
         "PROXY_UNREACHABLE",
         true,
       );
@@ -89,17 +110,17 @@ export function createApiClient(config: { proxyUrl: string; proxyToken: string }
       body = JSON.parse(raw);
     } catch {
       throw new ApiClientError(
-        `The proxy URL answered with something other than CharViz data (HTTP ${response.status}). Check the URL in Settings.`,
+        `CharViz is not working right now. Try again later. (HTTP ${response.status})`,
         "PROXY_BAD_RESPONSE",
         false,
       );
     }
     if (!response.ok) {
       if (isErrorBody(body)) {
-        throw new ApiClientError(body.error, body.code, body.retryable === true);
+        throw new ApiClientError(readerMessage(body), body.code, body.retryable === true);
       }
       throw new ApiClientError(
-        `The Worker returned HTTP ${response.status}.`,
+        `CharViz is not working right now. Try again later. (HTTP ${response.status})`,
         "PROXY_BAD_RESPONSE",
         response.status >= 500,
       );
@@ -127,6 +148,7 @@ export function createApiClient(config: { proxyUrl: string; proxyToken: string }
       }
       return health;
     },
+    quota: () => call("/quota", CLIENT_TIMEOUTS_MS.quota, {}),
     gate: (text) => postJson("/gate", CLIENT_TIMEOUTS_MS.gate, { text }),
     embed: (text) => postJson("/embed", CLIENT_TIMEOUTS_MS.embed, { text }),
     extract: (request) => postJson("/extract", CLIENT_TIMEOUTS_MS.extract, request),

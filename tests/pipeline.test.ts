@@ -69,6 +69,7 @@ let novel = 0;
 let input: PipelineInput;
 const api = {
   health: vi.fn(),
+  quota: vi.fn(),
   gate: vi.fn(),
   embed: vi.fn(),
   extract: vi.fn(),

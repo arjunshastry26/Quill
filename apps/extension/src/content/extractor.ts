@@ -5,17 +5,242 @@ const CONTAINERS = "article, main, .chapter-content, .entry-content";
 const EXCLUDED = "nav, header, footer, aside";
 const BLOCKS = "p, li, blockquote, h1, h2, h3, h4";
 
-/** Story paragraphs on the page, in document order. */
-export function findParagraphs(root: Document): HTMLParagraphElement[] {
-  const inContainers = Array.from(
-    root.querySelectorAll<HTMLParagraphElement>(
-      CONTAINERS.split(", ")
-        .map((selector) => `${selector} p`)
-        .join(", "),
-    ),
+/** Never story text. Pruned with everything inside it. */
+const IGNORED = `${EXCLUDED}, h1, h2, h3, h4, h5, h6, script, style, noscript, template, svg, canvas, button, select, textarea, input, form, a, [contenteditable="true"], #comments, .comments, .comment-list, #disqus_thread, charviz-pill`;
+/** A paragraph longer than this is cut at the next sentence end. */
+const LONG_PARAGRAPH = 1500;
+const SENTENCE_END = /[.!?…]["”'’)]*\s*$/;
+
+interface TextPiece {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+/** One paragraph as the reader sees it, whatever tags the site builds it from. */
+export interface TextUnit {
+  text: string;
+  /** The nearest block-level element. Several paragraphs can share one. */
+  block: HTMLElement;
+  pieces: TextPiece[];
+  /** Same-origin frames that contain the text, innermost first. */
+  frames: HTMLIFrameElement[];
+  inContainer: boolean;
+}
+
+class UnitBuilder {
+  readonly units: TextUnit[] = [];
+  private pieces: TextPiece[] = [];
+  private raw = "";
+  private block: HTMLElement | null = null;
+  private frames: HTMLIFrameElement[] = [];
+  private breaks = 0;
+
+  add(node: Text, block: HTMLElement, frames: HTMLIFrameElement[]): void {
+    if (block !== this.block) {
+      this.flush();
+      this.block = block;
+      this.frames = frames;
+    }
+    const { data } = node;
+    if (data.trim()) {
+      // One line break after a full sentence starts a paragraph; mid-sentence it is a wrapped line.
+      if (this.breaks >= 2 || (this.breaks === 1 && SENTENCE_END.test(this.raw))) this.flush();
+      this.breaks = 0;
+    }
+    let start = 0;
+    for (const match of data.matchAll(/[.!?…]["”'’)]*\s+/g)) {
+      const end = match.index + match[0].length;
+      if (this.raw.length + end - start < LONG_PARAGRAPH) continue;
+      this.push(node, start, end);
+      this.flush();
+      start = end;
+    }
+    this.push(node, start, data.length);
+  }
+
+  lineBreak(): void {
+    this.breaks += 1;
+    this.raw += " ";
+  }
+
+  flush(): void {
+    const text = normalizeText(this.raw);
+    if (text && this.block) {
+      this.units.push({
+        text,
+        block: this.block,
+        pieces: this.pieces,
+        frames: this.frames,
+        inContainer: this.block.closest(CONTAINERS) !== null,
+      });
+    }
+    this.pieces = [];
+    this.raw = "";
+    this.breaks = 0;
+  }
+
+  private push(node: Text, start: number, end: number): void {
+    if (end <= start) return;
+    this.pieces.push({ node, start, end });
+    this.raw += node.data.slice(start, end);
+  }
+}
+
+function shadowRootOf(element: HTMLElement): ShadowRoot | null {
+  if (element.shadowRoot) return element.shadowRoot;
+  // Closed roots are only looked up on custom elements, which are the ones that use them.
+  return element.localName.includes("-") ? chrome.dom.openOrClosedShadowRoot(element) : null;
+}
+
+function frameBody(frame: HTMLIFrameElement): HTMLElement | null {
+  try {
+    return frame.contentDocument?.body ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function collect(
+  root: HTMLElement | ShadowRoot,
+  frames: HTMLIFrameElement[],
+  builder: UnitBuilder,
+): void {
+  const view = root.ownerDocument.defaultView;
+  if (!view) return;
+  const blocks = new Map<Node, HTMLElement>();
+  const hidden = new Set<Node>();
+  const host = root.nodeType === Node.ELEMENT_NODE ? root : (root as ShadowRoot).host;
+  blocks.set(root, host as HTMLElement);
+
+  const walker = root.ownerDocument.createTreeWalker(
+    root,
+    NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+    (node) => {
+      if (node.nodeType === Node.TEXT_NODE) return NodeFilter.FILTER_ACCEPT;
+      const element = node as HTMLElement;
+      if (element.matches(IGNORED)) return NodeFilter.FILTER_REJECT;
+      const { display, visibility } = view.getComputedStyle(element);
+      if (display === "none") return NodeFilter.FILTER_REJECT;
+      if (visibility !== "visible") hidden.add(element);
+      const inline = display.startsWith("inline") || /^(contents|ruby)/.test(display);
+      const parent = element.parentNode && blocks.get(element.parentNode);
+      blocks.set(element, inline && parent ? parent : element);
+      return NodeFilter.FILTER_ACCEPT;
+    },
   );
-  const paragraphs = inContainers.length > 0 ? inContainers : Array.from(root.querySelectorAll("p"));
-  return paragraphs.filter((paragraph) => !paragraph.closest(EXCLUDED));
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const block = node.parentNode && blocks.get(node.parentNode);
+      if (block && !hidden.has(node.parentNode as Node)) builder.add(node as Text, block, frames);
+      continue;
+    }
+    const element = node as HTMLElement;
+    if (element.localName === "br") {
+      builder.lineBreak();
+      continue;
+    }
+    const inner =
+      element.localName === "iframe"
+        ? frameBody(element as HTMLIFrameElement)
+        : shadowRootOf(element);
+    if (!inner) continue;
+    builder.flush();
+    const isFrame = element.localName === "iframe";
+    collect(inner, isFrame ? [element as HTMLIFrameElement, ...frames] : frames, builder);
+    builder.flush();
+  }
+}
+
+/**
+ * Story paragraphs on the page, in document order. Reads the page itself rather than a
+ * selection, so it works where a site blocks selecting or copying.
+ */
+export function findUnits(): TextUnit[] {
+  const builder = new UnitBuilder();
+  collect(document.body, [], builder);
+  builder.flush();
+  const length = (units: TextUnit[]) => units.reduce((sum, unit) => sum + unit.text.length, 0);
+  const contained = builder.units.filter((unit) => unit.inContainer);
+  // Trust `article` or `main` only when most of the text is really in there.
+  return length(contained) * 2 >= length(builder.units) ? contained : builder.units;
+}
+
+export function rangeOf(unit: TextUnit): Range | null {
+  const first = unit.pieces[0];
+  const last = unit.pieces[unit.pieces.length - 1];
+  if (!first?.node.isConnected || !last?.node.isConnected) return null;
+  // The page may have shortened its text since it was read.
+  if (first.start > first.node.length || last.end > last.node.length) return null;
+  const range = first.node.ownerDocument.createRange();
+  range.setStart(first.node, first.start);
+  range.setEnd(last.node, last.end);
+  return range;
+}
+
+interface Box {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+function intersect(a: Box, b: Box): Box {
+  return {
+    left: Math.max(a.left, b.left),
+    top: Math.max(a.top, b.top),
+    right: Math.min(a.right, b.right),
+    bottom: Math.min(a.bottom, b.bottom),
+  };
+}
+
+function area(box: Box): number {
+  return Math.max(0, box.right - box.left) * Math.max(0, box.bottom - box.top);
+}
+
+/** The part of the unit's own frame that is on screen, in that frame's coordinates. */
+function visibleBox(unit: TextUnit): Box {
+  let box: Box = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+  for (const frame of [...unit.frames].reverse()) {
+    const { left, top } = frame.getBoundingClientRect();
+    const x = left + frame.clientLeft;
+    const y = top + frame.clientTop;
+    box = intersect(
+      { left: box.left - x, top: box.top - y, right: box.right - x, bottom: box.bottom - y },
+      { left: 0, top: 0, right: frame.clientWidth, bottom: frame.clientHeight },
+    );
+  }
+  return box;
+}
+
+/** Limits a box to the scrolling and page-turning containers around an element. */
+function clipToScrollers(box: Box, element: Element): Box {
+  const { body, documentElement, defaultView } = element.ownerDocument;
+  let clipped = box;
+  for (let node: Element | null = element; node && node !== body && node !== documentElement; ) {
+    if (defaultView?.getComputedStyle(node).overflow !== "visible") {
+      clipped = intersect(clipped, node.getBoundingClientRect());
+    }
+    const parent: Node | null = node.assignedSlot ?? node.parentNode;
+    node = parent && "host" in parent ? (parent as ShadowRoot).host : (parent as Element | null);
+  }
+  return clipped;
+}
+
+/** True when at least `ratio` of the text, or of the window's height, is showing. */
+export function isOnScreen(unit: TextUnit, ratio: number): boolean {
+  const range = rangeOf(unit);
+  if (!range) return false;
+  const rects = Array.from(range.getClientRects());
+  const total = rects.reduce((sum, rect) => sum + area(rect), 0);
+  let box = visibleBox(unit);
+  if (total === 0 || !rects.some((rect) => area(intersect(rect, box)) > 0)) return false;
+  box = clipToScrollers(box, unit.block);
+  const shown = rects.map((rect) => intersect(rect, box)).filter((rect) => area(rect) > 0);
+  if (shown.reduce((sum, rect) => sum + area(rect), 0) >= total * ratio) return true;
+  const top = Math.min(...shown.map((rect) => rect.top));
+  const bottom = Math.max(...shown.map((rect) => rect.bottom));
+  return bottom - top >= window.innerHeight * ratio;
 }
 
 function lastSentences(text: string, limit: number): string {
@@ -48,6 +273,16 @@ export function surroundingContext(block: Element | null, text: string): string 
   for (let i = 0; sibling && i < 2; i += 1, sibling = sibling.nextElementSibling) {
     if (sibling.matches(BLOCKS)) after.push(normalizeText(sibling.textContent ?? ""));
   }
+  return joinContext(before, after);
+}
+
+/** Context for one of the paragraphs found by `findUnits`. */
+export function unitContext(units: TextUnit[], index: number): string {
+  const texts = (from: number, to: number) => units.slice(from, to).map((unit) => unit.text);
+  return joinContext(texts(Math.max(0, index - 2), index), texts(index + 1, index + 3));
+}
+
+function joinContext(before: string[], after: string[]): string {
   // Text before the passage is where a pronoun's owner is usually named, so it gets more room.
   const lead = lastSentences(normalizeText(before.join(" ")), 1200);
   const trail = firstSentences(normalizeText(after.join(" ")), 600);
