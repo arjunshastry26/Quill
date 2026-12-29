@@ -268,7 +268,9 @@ export function PreviewTab(props: {
 
       {run?.status === "skipped" && run.skip && (
         <div className="panel space-y-3">
-          <h2 className="font-semibold">No new portrait</h2>
+          <h2 className="font-semibold">
+            {skipCharacterId ? "Already in your bookmarks" : "No new portrait"}
+          </h2>
           <p>{run.skip.message}.</p>
           <blockquote className="border-l-2 border-line pl-3 text-soft">
             {run.input.text}

@@ -120,14 +120,21 @@ const runAndSave = async (patch: Partial<PipelineInput> = {}) => {
 };
 
 describe("runPipeline", () => {
-  it("creates a character, then skips the paragraph as seen", async () => {
+  it("skips a paragraph once its character is bookmarked", async () => {
     const state = await runPipeline(input, {}, deps);
     expect(state.status).toBe("done");
     expect(state.result).toMatchObject({ mode: "new", name: "Ethan", isEdit: false });
     expect(published.length).toBeGreaterThan(5);
+    await saveResult(state, state.result as NonNullable<typeof state.result>);
     const again = await runPipeline({ ...input, text: ` ${input.text}\n` }, {}, deps);
     expect(again.skip?.kind).toBe("seen");
     expect(api.gate).toHaveBeenCalledOnce();
+  });
+  it("paints a paragraph again if its portrait was never bookmarked", async () => {
+    await runPipeline(input, {}, deps);
+    const again = await runPipeline(input, {}, deps);
+    expect(again.status).toBe("done");
+    expect(api.render).toHaveBeenCalledTimes(2);
   });
   it("stops at the gate and says why", async () => {
     api.gate.mockResolvedValue({ answers: answers(0.42), usage: { input_tokens: 1 } });
@@ -147,7 +154,7 @@ describe("runPipeline", () => {
     const auto = await runPipeline({ ...input, text }, {}, deps);
     expect(auto.skip).toMatchObject({
       kind: "duplicate",
-      message: "Duplicate of Ethan (sim 0.95)",
+      message: "This describes Ethan the way you already bookmarked them",
       characterId: saved.result?.savedCharacterId,
     });
     expect(api.extract).toHaveBeenCalledOnce();

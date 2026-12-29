@@ -20,12 +20,12 @@ import {
   getCharactersByNovel,
 } from "../db/charvizDb";
 import { connect } from "../lib/connection";
-import { resolveNovelKey } from "../lib/filter";
+import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
-import { findRun, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
+import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
 
 const MENU_ID = "charviz-visualize";
 
@@ -108,9 +108,19 @@ function isFatal(state: PipelineState): boolean {
 
 async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
   const state = await enqueue(async () => {
+    // The reader came back to this page: show the portrait again instead of painting another.
+    const painted = findUnsaved(input.novelKey, normalizeText(input.text));
+    if (painted?.status === "done") {
+      showRun(painted);
+      return painted;
+    }
     // Most paragraphs lead nowhere. Only a portrait or a failure may replace what is on screen.
+    // A character who is already bookmarked is mentioned when there is no portrait to replace.
     const deps = await createDeps((next) => {
-      if (next.result || next.status === "error") showRun(next);
+      const known = next.status === "skipped" && next.skip?.characterId !== undefined;
+      if (next.result || next.status === "error" || (known && !getSnapshot().current?.result)) {
+        showRun(next);
+      }
     });
     const result = await runPipeline(input, {}, deps);
     if (deps.settings.autoSave && result.status === "done" && result.result) {

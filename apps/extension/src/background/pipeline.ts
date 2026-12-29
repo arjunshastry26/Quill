@@ -273,7 +273,9 @@ async function checkPassage(run: Run, options: RunOptions): Promise<void> {
     throw new SkipRun({ kind: "filter", message: verdict.reason, canOverride: true });
   }
   const seen = await getSeen(seenKey(input.novelKey, await sha256Hex(input.text)));
-  if (seen) {
+  // A portrait that was never bookmarked is gone by now, so the paragraph deserves a new one.
+  const lost = seen?.outcome === "visualized" && seen.characterId === undefined;
+  if (seen && !lost) {
     throw new SkipRun({
       kind: "seen",
       message: SEEN_MESSAGES[seen.outcome],
@@ -317,7 +319,7 @@ async function findCandidates(
       await markSeen(input, "duplicate", closest.character.id);
       throw new SkipRun({
         kind: "duplicate",
-        message: `Duplicate of ${closest.character.name} (sim ${closest.similarity.toFixed(2)})`,
+        message: `This describes ${closest.character.name} the way you already bookmarked them`,
         characterId: closest.character.id,
         canOverride: true,
       });
