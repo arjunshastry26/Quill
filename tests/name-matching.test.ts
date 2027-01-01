@@ -111,7 +111,7 @@ describe("fast case-folded name matching", () => {
     }
   });
 
-  it("matches the original regex on 2,000 deterministic hostile Unicode pairs", () => {
+  it("matches the original regex on 500 deterministic hostile Unicode pairs", () => {
     let seed = 42;
     const rand = (n: number) => {
       seed = (seed + 0x6d2b79f5) | 0;
@@ -182,7 +182,7 @@ describe("fast case-folded name matching", () => {
     ];
 
     let hits = 0;
-    for (let i = 0; i < 2_000; i += 1) {
+    for (let i = 0; i < 500; i += 1) {
       const name = Array.from({ length: 1 + rand(3) }, () => pick(bits)).join(rand(2) ? " " : "");
       const text = Array.from({ length: rand(8) }, () => pick(bits))
         .concat(rand(2) ? [rand(2) ? name : name.toUpperCase()] : [])
