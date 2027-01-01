@@ -53,6 +53,8 @@ import {
   checkScanOff,
   clearUnsaved,
   dropUnsaved,
+  failRun,
+  findAsked,
   findRun,
   findUnsaved,
   flushState,
@@ -61,8 +63,10 @@ import {
   samePlace,
   setAutoScan,
   showRun,
+  startRun,
   stateReady,
   subscribe,
+  updateRun,
   withPortrait,
 } from "./state";
 import type { Change } from "./state";
@@ -99,6 +103,13 @@ function markParagraph(state: PipelineState, characterId: string, name: string):
 
 const pageOf = (url: string) => url.split("#")[0];
 
+/** The same words on the same page, with the same text around them. Elsewhere they can describe someone else. */
+function sameRequest(a: PipelineInput, b: PipelineInput): boolean {
+  return (
+    passageKey(a) === passageKey(b) && pageOf(a.url) === pageOf(b.url) && a.context === b.context
+  );
+}
+
 /** Whether a portrait would still be matched against the same saved characters, unchanged. */
 function sameCandidates(
   { input, result }: PipelineState,
@@ -123,8 +134,7 @@ async function recallForReader(
   if (!painted?.result) return undefined;
   const { artStyle, matchSimThreshold } = (await loading).settings;
   if (painted.result.artStyle !== artStyle) return undefined;
-  if (pageOf(painted.input.url) !== pageOf(input.url)) return undefined;
-  if (painted.input.context !== input.context) return undefined;
+  if (!sameRequest(painted.input, input)) return undefined;
   const characters = await getCharactersByNovel(input.novelKey);
   return sameCandidates(painted, characters, matchSimThreshold)
     ? asAskedNow(painted, input)
@@ -197,7 +207,10 @@ async function save(
     // First, so that Chrome stopping us in between cannot offer a bookmarked portrait as a new one.
     void forgetPassage(state.input.novelKey, state.input.text);
     const done = await saveResult(target.state, target.edits);
-    if (lanes.isReaderActive() && getSnapshot().current?.runId !== done.runId) {
+    if (findAsked(({ runId }) => runId === done.runId)) {
+      // The reader has already asked to have it repainted.
+      updateRun({ ...done, status: "running" });
+    } else if (lanes.isReaderActive() && getSnapshot().current?.runId !== done.runId) {
       dropUnsaved(done.runId);
     } else {
       showRun(done);
@@ -211,28 +224,78 @@ async function save(
   return saved;
 }
 
+/** How each unfinished request of the reader will end, by run. */
+const turns = new Map<string, Promise<PipelineState>>();
+
+/** Runs what the reader asked for when its turn comes. What is on screen for it never stays busy. */
+function takeTurn(
+  key: string,
+  runId: string,
+  job: () => Promise<PipelineState>,
+): Promise<PipelineState> {
+  const turn = lanes
+    .enqueueFor(key, job)
+    .catch((error: unknown) => {
+      failRun(runId, error);
+      throw error;
+    })
+    .finally(() => {
+      if (turns.get(runId) === turn) turns.delete(runId);
+    });
+  turns.set(runId, turn);
+  return turn;
+}
+
+/** Shows a remembered portrait without waiting for what is being painted. */
+async function showRemembered(
+  input: PipelineInput,
+  runId: string,
+): Promise<PipelineState | undefined> {
+  const loading = createDeps(updateRun);
+  // It would be bookmarked too, and that must see what the requests before it have saved.
+  if ((await loading).settings.autoSave) return undefined;
+  const painted = await recallForReader(input, loading);
+  if (painted) updateRun(painted, runId);
+  return painted;
+}
+
 async function run(
   input: PipelineInput,
   options: RunOptions = {},
   /** Show the portrait this passage already has, instead of painting another. */
   reuse = false,
 ): Promise<PipelineState> {
-  return lanes.enqueueFor(passageKey(input), async () => {
-    const startedAt = Date.now();
-    const loading = createDeps(showRun);
-    let looking = reuse;
-    const lookup = reuse
-      ? recallForReader(input, loading)
-          .catch(() => undefined)
-          .finally(() => (looking = false))
+  const first = initialState({ ...input, text: normalizeText(input.text) });
+  const same = reuse ? findAsked((run) => sameRequest(run.input, input)) : undefined;
+  // The reader sees at once that the request was received, also while another one is painted.
+  if (same) showRun(same);
+  else startRun(first);
+  const shown = (same ?? first).runId;
+  const sameTurn = same && turns.get(same.runId)?.catch(() => undefined);
+  const early =
+    reuse && !same && lanes.isReaderActive()
+      ? showRemembered(input, shown).catch(() => undefined)
       : undefined;
+
+  return takeTurn(passageKey(input), first.runId, async () => {
+    const remembered = await early;
+    if (remembered) return remembered;
+    const answer = await sameTurn;
+    const startedAt = Date.now();
+    const loading = createDeps(updateRun);
+    const lookup = reuse ? recallForReader(input, loading).catch(() => undefined) : undefined;
     const deps = await loading;
-    // Opening a large library can take a moment, and the reader should see that work has started.
-    if (looking) showRun(initialState({ ...input, text: normalizeText(input.text) }));
+    // Asked for twice, painted once. Without candidates it was painted from a reference the reader chose.
+    const made = answer?.status === "done" ? answer.result : null;
+    if (answer && made?.candidates !== undefined && made.artStyle === deps.settings.artStyle) {
+      const live = findRun(answer.runId);
+      // A bookmark leaves its mark in the tab the reader asked from last.
+      if (live) updateRun({ ...live, input: { ...live.input, tabId: input.tabId } });
+      return answer;
+    }
     const painted = await lookup;
-    if (painted) showRun(painted);
-    const state = painted ?? (await runPipeline(input, options, deps));
-    if (options.referenceId && state.status === "done") patchState({ pinnedReference: null });
+    if (painted || same) updateRun(painted ?? first, shown);
+    const state = painted ?? (await runPipeline(input, { ...options, runId: first.runId }, deps));
     if (deps.settings.autoSave && state.status === "done" && state.result) {
       const full = painted ? await withPortrait(state) : state;
       return save(async () => full, state.result, options.forceNew ? undefined : startedAt);
@@ -242,9 +305,24 @@ async function run(
   });
 }
 
-function runManual(input: PipelineInput): Promise<PipelineState> {
-  const referenceId = getSnapshot().pinnedReference?.id ?? null;
-  return run(input, { referenceId }, referenceId === null);
+/** Runs a new request. A pinned reference goes to the first one made after it was chosen. */
+async function runNew(input: PipelineInput, reuse: boolean): Promise<PipelineState> {
+  const { pinnedReference } = getSnapshot();
+  const key = passageKey(input);
+  if (!pinnedReference || (pinnedReference.usedFor ?? key) !== key) return run(input, {}, reuse);
+  const { id, name } = pinnedReference;
+  patchState({ pinnedReference: { id, name, usedFor: key } });
+  let done = false;
+  try {
+    const state = await run(input, { referenceId: id });
+    done = state.status === "done";
+    return state;
+  } finally {
+    // Until it has led to a portrait it stays pinned, for the next request to use.
+    if (getSnapshot().pinnedReference?.usedFor === key) {
+      patchState({ pinnedReference: done ? null : { id, name } });
+    }
+  }
 }
 
 /** Failures that would repeat for every following paragraph. */
@@ -379,7 +457,7 @@ async function handleContentMessage(
     case "CONTENT_READY":
       return contentReady(tab, tabId);
     case "VISUALIZE_SELECTION":
-      await runManual(await toInput(message.passage, tab, "manual"));
+      await runNew(await toInput(message.passage, tab, "manual"), true);
       return null;
     case "AUTOSCAN_PARAGRAPH":
       return scanParagraph(await toInput(message.passage, tab, "auto"));
@@ -455,7 +533,7 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
   switch (message.type) {
     case "RUN_TEXT":
       // The sample is how readers check that the Worker answers, so it always paints.
-      await run(message.input, { referenceId: getSnapshot().pinnedReference?.id ?? null });
+      await runNew(message.input, false);
       return null;
     case "VISUALIZE_ANYWAY": {
       const { input, skip } = requireRun(message.runId);
@@ -467,13 +545,14 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
       return null;
     case "REGENERATE":
-      await lanes.enqueueFor(message.runId, async () => {
+      startRun({ ...requireRun(message.runId), status: "running", error: null, skip: null });
+      await takeTurn(message.runId, message.runId, async () => {
         // A bookmark that was pressed first must be part of what is repainted.
         await lanes.enqueue("save", async () => undefined);
         const state = await regenerate(
           await withPortrait(requireRun(message.runId)),
           message,
-          await createDeps(showRun),
+          await createDeps(updateRun),
         );
         void rememberPainted(state);
         return state;
@@ -559,7 +638,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
         : await sendToTab(tab.id, { type: "GET_SELECTION" })
             .then((reply) => (reply as PassagePayload | null) ?? fallback)
             .catch(() => fallback);
-    await runManual(await toInput(passage, tab, "manual"));
+    await runNew(await toInput(passage, tab, "manual"), true);
   })().catch(console.error);
 });
 

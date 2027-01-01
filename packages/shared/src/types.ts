@@ -258,9 +258,13 @@ export interface AutoScanStats {
 
 export interface ExtensionSnapshot {
   current: PipelineState | null;
-  /** Completed but unsaved runs that were replaced by a newer one, newest first. */
+  /**
+   * Runs that were replaced by a newer one, newest first: unsaved portraits, and what the reader
+   * asked for that is not finished or has failed.
+   */
   history: PipelineState[];
-  pinnedReference: { id: string; name: string } | null;
+  /** `usedFor` is the passage of the request that is using it right now. */
+  pinnedReference: { id: string; name: string; usedFor?: string } | null;
   autoScan: Record<string, AutoScanStats>;
   focusCharacterId: string | null;
   /** Bumped whenever stored characters change, so open panels can reload. */

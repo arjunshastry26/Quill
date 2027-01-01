@@ -579,6 +579,499 @@ describe("switching Auto-Scan on again", () => {
   });
 });
 
+describe("asking for something while another portrait is being painted", () => {
+  const MARCUS = "Marcus waited there, black hair tied back over a long grey travelling coat.";
+  const RETURN = "Ethan came back with his hair cut short, in a patched green tunic.";
+  const names = () => state.getSnapshot().history.map(({ result }) => result?.name);
+  const statuses = () =>
+    [current(), ...state.getSnapshot().history].map((run) => `${run.input.text.split(" ")[0]} ${run.status}`);
+  const refusal = (code: string) =>
+    Response.json({ error: code, code, retryable: false, requestId: "1" }, { status: 429 });
+
+  /** Holds every painting until `next` lets the oldest one go, with an answer or as usual. */
+  function holdPaintings() {
+    const waiting: ((answer?: Response) => void)[] = [];
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (!url.includes("/render")) return fakeFetch(url, init);
+      const answer = await new Promise<Response | undefined>((resolve) => waiting.push(resolve));
+      const painted = await fakeFetch(url, init);
+      return answer ?? painted;
+    });
+    const begun = () => vi.waitFor(() => expect(waiting).toHaveLength(1));
+    const next = async (answer?: Response) => {
+      await begun();
+      waiting.shift()!(answer);
+    };
+    return { begun, next };
+  }
+  const regenerate = () => {
+    const { runId, result } = current();
+    const { name, traits, imagePrompt } = result!;
+    return panel({ type: "REGENERATE", runId, name, traits, imagePrompt, useReference: false });
+  };
+  const onScreen = (text: string, status: string) =>
+    vi.waitFor(() => expect(current()).toMatchObject({ status, input: { text } }));
+
+  it("shows the second request at once, paints one after the other and loses neither", async () => {
+    const paintings = holdPaintings();
+    const paid = paidFor(async () => {
+      const first = highlight(ETHAN);
+      await paintings.begun();
+      const second = highlight(CLARA);
+      await onScreen(CLARA, "running");
+      // Still one painting at a time, and nothing is paid for before its turn.
+      expect(calls).toMatchObject({ embed: 1, extract: 1 });
+      expect(statuses()).toEqual(["Clara running", "Ethan running"]);
+
+      await paintings.next();
+      await first;
+      await paintings.begun();
+      expect(statuses()).toEqual(["Clara running", "Ethan done"]);
+      await paintings.next();
+      await second;
+    });
+    expect(await paid).toEqual([0, 2, 2, 2]);
+    expect(statuses()).toEqual(["Clara done", "Ethan done"]);
+    await panel({ type: "RESTORE_RUN", runId: state.getSnapshot().history[0]!.runId });
+    expect(await portrait()).toMatch(/^data:image/);
+  });
+
+  it("shows a portrait it has without waiting, and leaves it on screen", async () => {
+    await highlight(CLARA);
+    const clara = await portrait();
+    await restartBrowser();
+    const paintings = holdPaintings();
+    const first = highlight(ETHAN);
+    await paintings.begun();
+    const paid = paidFor(async () => {
+      const second = highlight(CLARA);
+      await onScreen(CLARA, "done");
+      expect(await portrait()).toBe(clara);
+      expect(statuses()).toEqual(["Clara done", "Ethan running"]);
+      await paintings.next();
+      await Promise.all([first, second]);
+    });
+    // Only the painting that was already under way.
+    expect(await paid).toEqual([0, 0, 0, 1]);
+    expect(statuses()).toEqual(["Clara done", "Ethan done"]);
+    expect(await portrait()).toBe(clara);
+  });
+
+  it("leaves a portrait the reader opened on screen", async () => {
+    await highlight(CLARA);
+    const { runId } = current();
+    const paintings = holdPaintings();
+    const painting = highlight(ETHAN);
+    await paintings.begun();
+    await panel({ type: "RESTORE_RUN", runId });
+    await paintings.next();
+    await painting;
+    expect(statuses()).toEqual(["Clara done", "Ethan done"]);
+  });
+
+  it.each([
+    ["the quota is used up", () => refusal("DAILY_LIMIT_REACHED"), "error"],
+    ["the model refuses", () => refusal("CONTENT_FLAGGED"), "error"],
+    ["the connection drops", () => Response.error(), "error"],
+  ])("keeps the first request where the reader can find it when %s", async (_, answer, status) => {
+    const paintings = holdPaintings();
+    const first = highlight(ETHAN);
+    await paintings.begun();
+    const second = highlight(CLARA);
+    await onScreen(CLARA, "running");
+    await paintings.next(answer());
+    await first;
+    await paintings.next();
+    await second;
+    expect(statuses()).toEqual(["Clara done", `Ethan ${status}`]);
+
+    const failed = state.getSnapshot().history[0]!;
+    await panel({ type: "RESTORE_RUN", runId: failed.runId });
+    expect(current().error?.message).toBeTruthy();
+    const again = panel({ type: "VISUALIZE_ANYWAY", runId: failed.runId });
+    await paintings.next();
+    await again;
+    expect(statuses()).toEqual(["Ethan done", "Clara done"]);
+  });
+
+  it("does the same for a passage that says too little, until it is asked for again", async () => {
+    const paintings = holdPaintings();
+    const painting = highlight(ETHAN);
+    await paintings.begun();
+    const short = highlight("Too short");
+    const last = highlight(CLARA);
+    await paintings.next();
+    await Promise.all([painting, short]);
+    await paintings.next();
+    await last;
+    expect(statuses()).toEqual(["Clara done", "Too skipped", "Ethan done"]);
+    const { runId, skip } = state.getSnapshot().history[0]!;
+    expect(skip?.message).toContain("Select between");
+    await panel({ type: "RESTORE_RUN", runId });
+    expect(current().skip).toEqual(skip);
+    await highlight(CLARA);
+    expect(statuses()).toEqual(["Clara done", "Ethan done"]);
+  });
+
+  it("drops an old failure when the passage is highlighted again", async () => {
+    const paintings = holdPaintings();
+    const first = highlight(ETHAN);
+    await paintings.begun();
+    const second = highlight(CLARA);
+    await onScreen(CLARA, "running");
+    await paintings.next(refusal("CONTENT_FLAGGED"));
+    await first;
+    await paintings.next();
+    await second;
+    const again = highlight(ETHAN);
+    await paintings.next();
+    await again;
+    expect(statuses()).toEqual(["Ethan done", "Clara done"]);
+  });
+
+  it("never lets failures push out a portrait", async () => {
+    const people = ["Ada", "Ben", "Cleo", "Dan", "Eve", "Finn", "Gus"];
+    for (const name of people) await highlight(`${name} had long silver hair and a worn black coat.`);
+    expect(names()).toEqual(["Finn", "Eve", "Dan", "Cleo", "Ben", "Ada"]);
+    const requests = ["Hal", "Ida", "Jon"].map((name) =>
+      highlight(`${name} had long silver hair and a worn black coat.`),
+    );
+    offline = true;
+    await Promise.all(requests);
+    offline = false;
+    const { history } = state.getSnapshot();
+    expect(history.filter(({ result }) => result).map(({ result }) => result?.name)).toEqual([
+      "Gus",
+      ...people.slice(1, 6).reverse(),
+    ]);
+    expect(history.filter(({ status }) => status === "error")).toHaveLength(2);
+  });
+
+  it("goes back to a passage that is being painted, and pays for it once", async () => {
+    const paintings = holdPaintings();
+    const paid = paidFor(async () => {
+      const first = highlight(ETHAN);
+      await paintings.begun();
+      const { runId } = current();
+      const second = highlight(CLARA);
+      await onScreen(CLARA, "running");
+      const third = highlight(ETHAN, 2);
+      await onScreen(ETHAN, "running");
+      expect(current().runId).toBe(runId);
+      await paintings.next();
+      await first;
+      // Bookmarked before its second request has its turn.
+      await bookmark();
+      await paintings.next();
+      await Promise.all([second, third]);
+    });
+    expect(await paid).toEqual([0, 2, 2, 2]);
+    expect(current().input.tabId).toBe(2);
+    expect(statuses()).toEqual(["Ethan done", "Clara done"]);
+    expect(await characters.getAllCharacters()).toHaveLength(1);
+  });
+
+  it("paints the same passage again when the first attempt failed or has another style", async () => {
+    const paintings = holdPaintings();
+    for (const settle of [
+      () => paintings.next(refusal("CONTENT_FLAGGED")),
+      async () => {
+        setSettings({ artStyle: "comic_ink" });
+        await paintings.next();
+      },
+    ]) {
+      const first = highlight(ETHAN);
+      await paintings.begun();
+      const second = highlight(ETHAN);
+      await settle();
+      await first;
+      await paintings.next();
+      await second;
+      expect(current()).toMatchObject({ status: "done", input: { text: ETHAN } });
+      await panel({ type: "CLEAR_UNSAVED" });
+    }
+  });
+
+  it("repaints one portrait twice in turn, also after another was asked for", async () => {
+    await highlight(ETHAN);
+    const { runId } = current();
+    const before = await portrait();
+    const paintings = holdPaintings();
+    const clara = highlight(CLARA);
+    await paintings.begun();
+    await panel({ type: "RESTORE_RUN", runId });
+    const repaint = regenerate();
+    await onScreen(ETHAN, "running");
+    const twice = regenerate();
+    const marcus = highlight(MARCUS);
+    await onScreen(MARCUS, "running");
+    // The portrait it had is still there while the new one is painted.
+    expect(names()).toContain("Ethan");
+    for (let i = 0; i < 4; i += 1) await paintings.next();
+    await Promise.all([clara, repaint, twice, marcus]);
+    expect(calls.render).toBe(5);
+    expect(statuses().sort()).toEqual(["Clara done", "Ethan done", "Marcus done"]);
+    expect(current().input.text).toBe(MARCUS);
+    await panel({ type: "RESTORE_RUN", runId });
+    expect(await portrait()).not.toBe(before);
+  });
+
+  it("bookmarks a portrait that is already waiting to be repainted", async () => {
+    await highlight(ETHAN);
+    const { runId } = current();
+    const paintings = holdPaintings();
+    const clara = highlight(CLARA);
+    await paintings.begun();
+    await panel({ type: "RESTORE_RUN", runId });
+    const saving = bookmark();
+    await vi.waitFor(async () => expect(await characters.getAllCharacters()).toHaveLength(1));
+    const repaint = regenerate();
+    const marcus = highlight(MARCUS);
+    await Promise.all([saving, onScreen(MARCUS, "running")]);
+    for (let i = 0; i < 3; i += 1) await paintings.next();
+    await Promise.all([clara, repaint, marcus]);
+    await panel({ type: "RESTORE_RUN", runId });
+    await bookmark();
+    const [ethan, ...others] = await characters.getAllCharacters();
+    expect(others).toEqual([]);
+    expect(ethan!.previousBlobs).toHaveLength(1);
+  });
+
+  it("does not look busy for ever when a repaint cannot start", async () => {
+    await highlight(ETHAN);
+    await state.flushState();
+    for (const key of Object.keys(session)) {
+      if (key.startsWith(shared.PORTRAIT_PREFIX)) delete session[key];
+    }
+    await startWorker();
+    await expect(regenerate()).rejects.toThrow("no longer available");
+    expect(current().status).toBe("error");
+  });
+
+  it("bookmarks a late first portrait by itself without touching the screen", async () => {
+    setSettings({ autoSave: true });
+    const paintings = holdPaintings();
+    const first = highlight(ETHAN);
+    await paintings.begun();
+    const second = highlight(CLARA);
+    await onScreen(CLARA, "running");
+    await paintings.next();
+    await first;
+    expect(statuses()).toEqual(["Clara running"]);
+    expect(await characters.getAllCharacters()).toMatchObject([{ name: "Ethan", sourceQuote: ETHAN }]);
+    await paintings.next();
+    await second;
+    expect(current().result?.name).toBe("Clara");
+    expect(await characters.getAllCharacters()).toHaveLength(2);
+  });
+
+  it("keeps two highlights of one new person one bookmark", async () => {
+    setSettings({ autoSave: true });
+    const paintings = holdPaintings();
+    const both = [highlight(ETHAN), highlight(RETURN)];
+    await paintings.next();
+    await paintings.next();
+    await Promise.all(both);
+    const [ethan, ...others] = await characters.getAllCharacters();
+    expect(others).toEqual([]);
+    expect(ethan).toMatchObject({ name: "Ethan", sourceQuote: RETURN });
+    expect(ethan!.previousBlobs).toHaveLength(1);
+    expect(current().result?.mode).toBe("update");
+  });
+
+  it("uses a pinned reference for the request it was chosen for", async () => {
+    await highlight(CLARA);
+    await bookmark();
+    const [clara] = await characters.getAllCharacters();
+    const pin = () => panel({ type: "SET_REFERENCE", characterId: clara!.id });
+    const pinned = () => state.getSnapshot().pinnedReference?.name;
+    const modes = async (...texts: string[]) => {
+      const done = texts.map((text) => highlight(text));
+      await Promise.all(done);
+      return [...state.getSnapshot().history, current()].map(({ result }) => result?.mode).sort();
+    };
+    await pin();
+    expect(await modes(ETHAN, MARCUS)).toEqual(["new", "update"]);
+    expect(current()).toMatchObject({ input: { text: MARCUS }, result: { mode: "new" } });
+    expect(pinned()).toBeUndefined();
+
+    // It stays for the next one if it led to nothing, or if it was chosen in the meantime.
+    await pin();
+    offline = true;
+    await highlight(RETURN);
+    offline = false;
+    expect(pinned()).toBe("Clara");
+    const paintings = holdPaintings();
+    const first = highlight(RETURN);
+    await paintings.begun();
+    await pin();
+    await paintings.next();
+    await first;
+    expect(pinned()).toBe("Clara");
+
+    // Once cancelled, asking for the same passage again is a request without it.
+    const withClara = highlight(ETHAN);
+    await paintings.begun();
+    await panel({ type: "SET_REFERENCE", characterId: null });
+    const without = highlight(ETHAN);
+    await paintings.next();
+    await withClara;
+    expect(current().result?.matchedName).toBe("Clara");
+    await paintings.next();
+    await without;
+    expect(current()).toMatchObject({ status: "done", result: { mode: "new", name: "Ethan" } });
+  });
+
+  it("keeps a pinned reference for the next request when a portrait could not be bookmarked", async () => {
+    await highlight(CLARA);
+    await bookmark();
+    const [clara] = await characters.getAllCharacters();
+    setSettings({ autoSave: true });
+    await panel({ type: "SET_REFERENCE", characterId: clara!.id });
+    const real = IDBObjectStore.prototype.put;
+    const full = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (this: IDBObjectStore, value) {
+      if (this.name === "characters") throw new DOMException("full", "QuotaExceededError");
+      return real.call(this, value);
+    });
+    await expect(highlight(ETHAN)).rejects.toThrow("full");
+    full.mockRestore();
+    expect(state.getSnapshot().pinnedReference?.name).toBe("Clara");
+    await highlight(MARCUS);
+    expect(current().result?.matchedName).toBe("Clara");
+  });
+
+  it("does not promise a pinned reference to the next request while it is in use", async () => {
+    await highlight(CLARA);
+    await bookmark();
+    const [clara] = await characters.getAllCharacters();
+    await panel({ type: "SET_REFERENCE", characterId: clara!.id });
+    const free = () => {
+      const { pinnedReference } = state.getSnapshot();
+      return pinnedReference !== null && pinnedReference.usedFor === undefined;
+    };
+    expect(free()).toBe(true);
+    const paintings = holdPaintings();
+    const first = highlight(ETHAN);
+    await paintings.begun();
+    expect(free()).toBe(false);
+    await paintings.next(refusal("PROVIDER_LIMIT_REACHED"));
+    await first;
+    expect(free()).toBe(true);
+
+    // Chrome stops the extension while it is in use. Nothing is using it afterwards.
+    void highlight(ETHAN);
+    await paintings.begun();
+    await state.flushState();
+    await startWorker();
+    expect(free()).toBe(true);
+  });
+
+  it("keeps the newest look of a bookmark when an older portrait of it is renamed", async () => {
+    setSettings({ autoSave: true });
+    const paintings = holdPaintings();
+    const both = [highlight(ETHAN), highlight(RETURN)];
+    await paintings.begun();
+    await onScreen(RETURN, "running");
+    await panel({ type: "RESTORE_RUN", runId: state.getSnapshot().history[0]!.runId });
+    await paintings.next();
+    await paintings.next();
+    await Promise.all(both);
+    const looks = async () => {
+      const [ethan] = await characters.getAllCharacters();
+      return Promise.all([ethan!.imageBlob, ...ethan!.previousBlobs].map((blob) => blob.text()));
+    };
+    const before = await looks();
+    expect(new Set(before).size).toBe(2);
+    expect(current().input.text).toBe(ETHAN);
+    const { runId, result } = current();
+    await panel({ type: "SAVE_RESULT", runId, name: "Ethan the Grey", traits: result!.traits });
+    const [ethan] = await characters.getAllCharacters();
+    expect(ethan).toMatchObject({ name: "Ethan the Grey", sourceQuote: RETURN });
+    expect(await looks()).toEqual(before);
+  });
+
+  it("shows the awaited portrait when the one on screen is cleared away", async () => {
+    await highlight(MARCUS);
+    const { runId } = current();
+    const paintings = holdPaintings();
+    const waiting = highlight(CLARA);
+    await paintings.begun();
+    await panel({ type: "RESTORE_RUN", runId });
+    await panel({ type: "CLEAR_UNSAVED" });
+    expect(current()).toBeNull();
+    await paintings.next();
+    await waiting;
+    expect(statuses()).toEqual(["Clara done"]);
+  });
+
+  it("clears the unsaved portraits, but not what is being painted or waiting", async () => {
+    await highlight(MARCUS);
+    const paintings = holdPaintings();
+    const both = [highlight(ETHAN), highlight(CLARA)];
+    await paintings.begun();
+    await onScreen(CLARA, "running");
+    expect(names()).toContain("Marcus");
+    await panel({ type: "CLEAR_UNSAVED" });
+    expect(statuses()).toEqual(["Clara running", "Ethan running"]);
+    await paintings.next();
+    await paintings.next();
+    await Promise.all(both);
+    expect(statuses()).toEqual(["Clara done", "Ethan done"]);
+    await panel({ type: "CLEAR_UNSAVED" });
+    expect(state.getSnapshot()).toMatchObject({ current: null, history: [] });
+  });
+
+  it("shows nothing as busy after Chrome stopped it with one painting and one waiting", async () => {
+    await highlight(MARCUS);
+    const marcus = await portrait();
+    const paintings = holdPaintings();
+    void highlight(ETHAN);
+    await paintings.begun();
+    void highlight(CLARA);
+    await onScreen(CLARA, "running");
+    await state.flushState();
+    // An older version would only look at what was on screen.
+    expect((session.charviz_state as shared.ExtensionSnapshot).history.map(({ status }) => status)).toEqual([
+      "error",
+      "done",
+    ]);
+
+    vi.stubGlobal("fetch", fakeFetch);
+    await startWorker();
+    expect(statuses()).toEqual(["Clara error", "Ethan error", "Marcus done"]);
+    expect(current().error?.code).toBe("INTERRUPTED");
+    const [ethan, kept] = state.getSnapshot().history;
+    await panel({ type: "RESTORE_RUN", runId: kept!.runId });
+    expect(await portrait()).toBe(marcus);
+    await panel({ type: "RESTORE_RUN", runId: ethan!.runId });
+    expect(await paidFor(() => panel({ type: "VISUALIZE_ANYWAY", runId: ethan!.runId }))).toEqual(HIGHLIGHT);
+    expect(current().result?.name).toBe("Ethan");
+  });
+
+  it("ends a repaint that an older version left unfinished in the list", async () => {
+    await highlight(ETHAN);
+    await highlight(CLARA);
+    await state.flushState();
+    const { history } = session.charviz_state as shared.ExtensionSnapshot;
+    history[0]!.status = "running";
+    await startWorker();
+    expect(statuses()).toEqual(["Clara done", "Ethan error"]);
+  });
+
+  it("does not list what Auto-Scan is painting", async () => {
+    const paintings = holdPaintings();
+    await switchOn();
+    const scanning = scan(ETHAN);
+    await paintings.begun();
+    await onScreen(ETHAN, "running");
+    vi.stubGlobal("fetch", fakeFetch);
+    await highlight(CLARA);
+    expect(statuses()).toEqual(["Clara done"]);
+    void paintings.next();
+    await scanning;
+  });
+});
+
 describe("the store of remembered portraits", () => {
   it("has a new version whenever what portraits are made with changes", async () => {
     const { prismNoulMin, prismChoiceMin, prismRichnessMin, matchSimThreshold } =
@@ -779,6 +1272,30 @@ describe("the name of a novel", () => {
     await painting;
     expect(await inNovel("My Novel")).toEqual(["Ethan"]);
     expect(await inNovel("novel.test/tale")).toEqual([]);
+  });
+
+  it("counts for portraits on and off the screen while they are being painted", async () => {
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.includes("/render")) await held;
+      return fakeFetch(url, init);
+    });
+    const both = [highlight(ETHAN), highlight(CLARA)];
+    await vi.waitFor(() => expect(state.getSnapshot().history[0]?.steps.render).toBe("running"));
+    await rename("My Novel");
+    release();
+    await Promise.all(both);
+    // Neither went back to the old name with its next update.
+    const { history } = state.getSnapshot();
+    expect([current(), ...history].map(({ input, status }) => [input.novelKey, status])).toEqual([
+      ["My Novel", "done"],
+      ["My Novel", "done"],
+    ]);
+    await bookmark();
+    await panel({ type: "RESTORE_RUN", runId: state.getSnapshot().history[0]!.runId });
+    await bookmark();
+    expect(await inNovel("My Novel")).toEqual(["Clara", "Ethan"]);
   });
 
   it("finds characters that an earlier version kept under each chapter", async () => {
