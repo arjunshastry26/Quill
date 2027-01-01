@@ -18,6 +18,9 @@
     // allowance covers about 79 to 95 portraits a day.
     "PORTRAITS_PER_USER": "10",
     "PORTRAITS_PER_DAY": "75",
+    // Requests to Sarvam, which bills for them. A long chapter with Auto-Scan takes about 100.
+    "CHECKS_PER_USER": "2000",
+    "CHECKS_PER_DAY": "10000",
     "ALLOWED_ORIGIN": "*",
     "SARVAM_CHAT_URL": "https://api.sarvam.ai/v2/chat/completions"
   }

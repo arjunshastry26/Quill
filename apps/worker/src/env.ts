@@ -20,6 +20,8 @@ export interface WorkerEnv {
   QUOTA: QuotaNamespace;
   PORTRAITS_PER_USER?: string;
   PORTRAITS_PER_DAY?: string;
+  CHECKS_PER_USER?: string;
+  CHECKS_PER_DAY?: string;
   SARVAM_API_KEY?: string;
   PROXY_TOKEN?: string;
   ALLOWED_ORIGIN?: string;

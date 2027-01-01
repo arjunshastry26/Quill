@@ -4,6 +4,8 @@ interface __BaseEnv_Env {
 	AI: Ai;
 	PORTRAITS_PER_USER: string;
 	PORTRAITS_PER_DAY: string;
+	CHECKS_PER_USER: string;
+	CHECKS_PER_DAY: string;
 	ALLOWED_ORIGIN: string;
 	SARVAM_CHAT_URL: string;
 	SARVAM_API_KEY: string;
@@ -22,7 +24,7 @@ type StringifyValues<EnvType extends Record<string, unknown>> = {
 	[Binding in keyof EnvType]: EnvType[Binding] extends string ? EnvType[Binding] : string;
 };
 declare namespace NodeJS {
-	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "PORTRAITS_PER_USER" | "PORTRAITS_PER_DAY" | "ALLOWED_ORIGIN" | "SARVAM_CHAT_URL" | "SARVAM_API_KEY" | "PROXY_TOKEN">> {}
+	interface ProcessEnv extends StringifyValues<Pick<Cloudflare.Env, "PORTRAITS_PER_USER" | "PORTRAITS_PER_DAY" | "CHECKS_PER_USER" | "CHECKS_PER_DAY" | "ALLOWED_ORIGIN" | "SARVAM_CHAT_URL" | "SARVAM_API_KEY" | "PROXY_TOKEN">> {}
 }
 declare module "*.txt" {
 	const value: string;

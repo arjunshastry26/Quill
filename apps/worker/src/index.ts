@@ -2,7 +2,7 @@ import { MAX_INPUT_IMAGE_BYTES } from "@charviz/shared";
 import type { HealthResponse } from "@charviz/shared";
 import type { z } from "zod";
 import type { WorkerEnv } from "./env";
-import { readQuota, requireQuota, withPortrait } from "./quota";
+import { countCheck, readQuota, requireQuota, withPortrait } from "./quota";
 import type { WaitUntil } from "./quota";
 import { renderPortrait } from "./render";
 import {
@@ -140,16 +140,20 @@ async function readForm(request: Request): Promise<Record<string, unknown>> {
 const POST_ROUTES: Record<string, Handler> = {
   "/gate": async (request, env) => {
     const { text } = validate(gateRequestSchema, await readJson(request));
+    await countCheck(request, env);
     return prismGate(env, text);
   },
   "/embed": async (request, env) => {
     const { text, prefixMode } = validate(embedRequestSchema, await readJson(request));
     // Every portrait starts here, so stop before the costlier steps when none are left.
-    await requireQuota(request, env);
+    await Promise.all([requireQuota(request, env), countCheck(request, env)]);
     return embedText(env, text, prefixMode);
   },
-  "/extract": async (request, env) =>
-    extractCharacter(env, validate(extractRequestSchema, await readJson(request))),
+  "/extract": async (request, env) => {
+    const body = validate(extractRequestSchema, await readJson(request));
+    await countCheck(request, env);
+    return extractCharacter(env, body);
+  },
   "/render": async (request, env, waitUntil) => {
     const body = validate(renderRequestSchema, await readForm(request));
     return withPortrait(request, env, () => renderPortrait(env, body), waitUntil);
