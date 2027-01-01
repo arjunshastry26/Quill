@@ -140,14 +140,12 @@ function collect(
       builder.lineBreak();
       continue;
     }
-    const inner =
-      element.localName === "iframe"
-        ? frameBody(element as HTMLIFrameElement)
-        : shadowRootOf(element);
+    const frame =
+      element.localName === "iframe" ? (element as HTMLIFrameElement) : null;
+    const inner = frame ? frameBody(frame) : shadowRootOf(element);
     if (!inner) continue;
     builder.flush();
-    const isFrame = element.localName === "iframe";
-    collect(inner, isFrame ? [element as HTMLIFrameElement, ...frames] : frames, builder);
+    collect(inner, frame ? [frame, ...frames] : frames, builder);
     builder.flush();
   }
 }

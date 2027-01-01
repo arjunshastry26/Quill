@@ -4,7 +4,6 @@ import type {
   ExtractRequest,
   ExtractResponse,
   GateResponse,
-  HealthResponse,
   PortraitQuota,
   RenderRequest,
   RenderResponse,
@@ -23,7 +22,6 @@ export class ApiClientError extends Error {
 }
 
 export interface CharvizApi {
-  health(): Promise<HealthResponse>;
   quota(): Promise<PortraitQuota>;
   gate(text: string): Promise<GateResponse>;
   embed(text: string): Promise<EmbedResponse>;
@@ -33,7 +31,6 @@ export interface CharvizApi {
 
 /** The Worker may retry an upstream call once, so each limit covers two attempts and a pause. */
 const CLIENT_TIMEOUTS_MS = {
-  health: 10_000,
   quota: 10_000,
   gate: 35_000,
   embed: 35_000,
@@ -57,13 +54,6 @@ function readerMessage({ code, error }: ApiErrorBody): string {
 
 function baseUrl(proxyUrl: string): string {
   const trimmed = proxyUrl.trim().replace(/\/+$/, "");
-  if (!trimmed) {
-    throw new ApiClientError(
-      "Enter your Worker proxy URL in Settings first.",
-      "PROXY_NOT_CONFIGURED",
-      false,
-    );
-  }
   if (!/^https?:\/\/[^/\s]+/i.test(trimmed) || !URL.canParse(trimmed)) {
     throw new ApiClientError(
       "The Worker proxy URL must start with http:// or https://.",
@@ -112,7 +102,7 @@ export function createApiClient(config: {
       throw new ApiClientError(
         `CharViz is not working right now. Try again later. (HTTP ${response.status})`,
         "PROXY_BAD_RESPONSE",
-        false,
+        response.status >= 500,
       );
     }
     if (!response.ok) {
@@ -137,17 +127,6 @@ export function createApiClient(config: {
   }
 
   return {
-    async health() {
-      const health = await call<HealthResponse>("/health", CLIENT_TIMEOUTS_MS.health, {});
-      if (health.service !== "charviz-proxy") {
-        throw new ApiClientError(
-          "This URL is not a CharViz Worker.",
-          "PROXY_BAD_RESPONSE",
-          false,
-        );
-      }
-      return health;
-    },
     quota: () => call("/quota", CLIENT_TIMEOUTS_MS.quota, {}),
     gate: (text) => postJson("/gate", CLIENT_TIMEOUTS_MS.gate, { text }),
     embed: (text) => postJson("/embed", CLIENT_TIMEOUTS_MS.embed, { text }),
