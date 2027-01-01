@@ -37,6 +37,7 @@ import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { checkPages, listedOn } from "../db/pages";
 import { getSettings } from "../lib/settings";
 import { createLaneRunner, dedupAutoSaveTarget } from "./lanes";
+import { adoptOldNovels, inNovelNow, renameNovel } from "./novels";
 import {
   candidateKey,
   initialState,
@@ -190,7 +191,7 @@ async function save(
   newSince?: number,
 ): Promise<PipelineState> {
   const saved = await lanes.enqueue("save", async () => {
-    const state = await load();
+    const state = await inNovelNow(await load());
     const target =
       newSince === undefined ? { state, edits } : await dedupAutoSaveTarget(state, edits, newSince);
     // First, so that Chrome stopping us in between cannot offer a bookmarked portrait as a new one.
@@ -509,6 +510,9 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
         });
       });
       return null;
+    case "RENAME_NOVEL":
+      await lanes.enqueue("save", () => renameNovel(message.url, message.name));
+      return null;
     case "CLEAR_UNSAVED":
       // After a bookmark that was pressed first, which still needs its portrait.
       await lanes.enqueue("save", async () => {
@@ -529,7 +533,10 @@ function openPanel(tab: chrome.tabs.Tab): void {
 
 chrome.runtime.onInstalled.addListener(({ reason }) => {
   // The version before may have been an older one, which saves characters without listing them.
-  if (reason === "update") checkList(true);
+  if (reason === "update") {
+    checkList(true);
+    void stateReady.then(() => lanes.enqueue("save", adoptOldNovels)).catch(console.error);
+  }
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({

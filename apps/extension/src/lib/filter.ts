@@ -56,9 +56,26 @@ export function shouldSkipParagraph(text: string): FilterVerdict {
 
 const CHAPTER_SEGMENT = /^(?:chapters?|ch|c|episodes?|ep|volume|vol|v|book)[-_.]?\d+/i;
 
+/** Strict, because the first path segment is usually the novel itself. */
+const NUMBERED_CHAPTER = /^(?:chapters?|ch|episodes?|ep)[-_.]?\d+/i;
+/** `my-novel-chapter-4` and `my-novel-volume-2-chapter-4-the-duel`. Captures `my-novel`. */
+const CHAPTER_IN_SLUG =
+  /^(.+?)(?:[-_.]vol(?:ume)?[-_.]?\d+)?[-_.](?:chapters?|ch|episodes?|ep)[-_.]?\d+/i;
+/** Sites such as Wattpad start the address of every chapter with its own id. */
+const PART_ID = /^\d{6,}-/;
+
+/** Blogs put the date first: `/2024/05/my-novel-chapter-4`. Other dated pages keep their date. */
+function withoutDate(segments: string[]): string[] {
+  const [year = "", month = "", day = ""] = segments;
+  if (!/^(?:19|20)\d\d$/.test(year) || !/^\d{1,2}$/.test(month)) return segments;
+  const rest = segments.slice(/^\d{1,2}$/.test(day) ? 3 : 2);
+  const post = rest[0] ?? "";
+  return NUMBERED_CHAPTER.test(post) || CHAPTER_IN_SLUG.test(post) ? rest : segments;
+}
+
 /**
- * Identifies a novel by host and its first two path segments. Chapter-like segments end the
- * key, so `/my-novel/chapter-4` and `/my-novel/chapter-5` belong to the same novel.
+ * Identifies a novel by host and its first two path segments, up to the chapter. So
+ * `/my-novel/chapter-4`, `/my-novel/chapter-5` and `/my-novel-chapter-6` belong to one novel.
  */
 export function deriveNovelKey(url: string): string {
   let parsed: URL;
@@ -68,13 +85,37 @@ export function deriveNovelKey(url: string): string {
     return "unknown";
   }
   const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
-  const segments = parsed.pathname.split("/").filter(Boolean);
+  const novel: string[] = [];
+  const segments = withoutDate(parsed.pathname.split("/").filter(Boolean));
+  for (const [index, segment] of segments.slice(0, 2).entries()) {
+    const isChapter =
+      index === 0
+        ? NUMBERED_CHAPTER.test(segment)
+        : CHAPTER_SEGMENT.test(segment) || /^chapters?$/i.test(segment);
+    if (isChapter) break;
+    const slug = CHAPTER_IN_SLUG.exec(segment)?.[1];
+    if (slug === undefined) {
+      novel.push(segment);
+      continue;
+    }
+    // In `/my-novel/98765-chapter-4` the number belongs to the chapter.
+    if (!/^\d+$/.test(slug)) novel.push(slug.replace(PART_ID, ""));
+    break;
+  }
+  return [host || "local", ...novel].join("/");
+}
+
+/** The key from before chapter numbers inside a name were recognised. Only for moving old bookmarks. */
+export function oldNovelKey(url: string): string {
+  if (!URL.canParse(url)) return "unknown";
+  const { hostname, pathname } = new URL(url);
+  const segments = pathname.split("/").filter(Boolean);
   const chapterIndex = segments.findIndex(
     (segment, index) =>
-      index > 0 && (CHAPTER_SEGMENT.test(segment) || /^(chapter|chapters)$/i.test(segment)),
+      index > 0 && (CHAPTER_SEGMENT.test(segment) || /^chapters?$/i.test(segment)),
   );
   const novel = segments.slice(0, chapterIndex === -1 ? 2 : Math.min(2, chapterIndex));
-  return [host || "local", ...novel].join("/");
+  return [hostname.toLowerCase().replace(/^www\./, "") || "local", ...novel].join("/");
 }
 
 /** The user's chosen key for this page, or the derived one. */

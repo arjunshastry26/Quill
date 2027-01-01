@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { setNovelOverride } from "../../lib/settings";
+import { sendCommand } from "../hooks/useExtensionState";
 import type { ExtensionState } from "../hooks/useExtensionState";
 import { QuotaBar } from "./QuotaBar";
 
@@ -29,7 +29,7 @@ function NovelKeyEditor({ url, novelKey }: { url: string; novelKey: string }) {
       onSubmit={(event) => {
         event.preventDefault();
         setFailed(false);
-        setNovelOverride(url, draft).then(
+        sendCommand({ type: "RENAME_NOVEL", url, name: draft }).then(
           () => setDraft(null),
           () => setFailed(true),
         );

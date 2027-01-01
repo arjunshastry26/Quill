@@ -300,6 +300,7 @@ export type PanelMessage =
   | { type: "SET_REFERENCE"; characterId: string | null }
   | { type: "CONSUME_FOCUS" }
   | { type: "DELETE_CHARACTER"; characterId: string }
+  | { type: "RENAME_NOVEL"; url: string; name: string }
   | { type: "CLEAR_UNSAVED" };
 
 export type BackgroundToContentMessage =
