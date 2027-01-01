@@ -188,7 +188,9 @@ export function useExtensionState(): ExtensionState {
   const snapshot = useSnapshot();
   const settings = useSettings();
   const run = snapshot?.current;
-  const quota = useQuota(`${run?.runId}:${run?.status}`);
+  // A portrait can also be finished while another one is on screen.
+  const waiting = snapshot?.history.filter(({ status }) => status === "running").length;
+  const quota = useQuota(`${run?.runId}:${run?.status}:${waiting}`);
   const tab = useActiveTab();
   const [notice, setNotice] = useState<string | null>(null);
 
