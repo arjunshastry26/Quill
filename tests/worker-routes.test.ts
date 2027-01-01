@@ -546,4 +546,77 @@ describe("daily portraits", () => {
     expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 2, left: 2 });
     expect(vi.getTimerCount()).toBe(0);
   });
+  /** Counts straight away, but answers the given actions 7 seconds late. */
+  function slowQuota(slow: string[], vars: Partial<WorkerEnv> = {}) {
+    const real = quotaNamespace(vars);
+    const counter = real.get(real.idFromName("portraits"));
+    const quota: WorkerEnv["QUOTA"] = {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: async (url, init) => {
+          const response = await counter.fetch(url, init);
+          const { action } = JSON.parse(String(init?.body)) as { action: string };
+          if (slow.includes(action)) await new Promise((done) => setTimeout(done, 7_000));
+          return response;
+        },
+      }),
+    };
+    return { ...baseEnv, QUOTA: quota };
+  }
+  /** Paints one portrait, and returns the response plus the work left for after it. */
+  async function paintSlowly(env: WorkerEnv) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const form = new FormData();
+    form.append("prompt", "x");
+    const background: Promise<unknown>[] = [];
+    let response: Response | undefined;
+    const painting = worker
+      .fetch(new Request(urlFor("/render", ANA), { method: "POST", body: form }), env, {
+        waitUntil: (work) => void background.push(work),
+      })
+      .then((result) => (response = result));
+    // Form parsing runs on real time, so wait for the slow answer's timer before moving the clock.
+    await vi.waitUntil(() => vi.getTimerCount() === 2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await painting;
+    const finish = async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.all(background);
+    };
+    return { response: response as unknown as Response, finish };
+  }
+  it("gives a portrait back when the count is answered too late", async () => {
+    const env = slowQuota(["take"]);
+    const { response, finish } = await paintSlowly(env);
+    expect(await errorOf(response)).toMatchObject({ code: "UPSTREAM_TIMEOUT", retryable: true });
+    expect(aiRun).not.toHaveBeenCalled();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 1 });
+    await finish();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0 });
+  });
+  it("does not refund a late answer that refused the portrait", async () => {
+    const env = slowQuota(["take"], { PORTRAITS_PER_USER: "0" });
+    const { response, finish } = await paintSlowly(env);
+    expect(response.status).toBe(504);
+    await finish();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, left: 0 });
+  });
+  it("reports why the painting failed when the refund is slow", async () => {
+    aiRun.mockRejectedValue(new Error("3030: Your output has been flagged."));
+    const env = slowQuota(["refund"]);
+    const { response, finish } = await paintSlowly(env);
+    expect(await errorOf(response)).toMatchObject({ code: "CONTENT_FLAGGED", retryable: false });
+    await finish();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0 });
+  });
+  it("still uses up everyone's portraits when the refund is slow", async () => {
+    aiRun.mockRejectedValue(
+      new Error("4006: you have used up your daily free allocation of 10,000 neurons"),
+    );
+    const env = slowQuota(["refund"]);
+    const { response, finish } = await paintSlowly(env);
+    expect(await errorOf(response)).toMatchObject({ code: "SERVICE_LIMIT_REACHED" });
+    await finish();
+    expect(await quotaOf(BEN, env)).toMatchObject({ used: 0, left: 0 });
+  });
 });

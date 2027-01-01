@@ -93,16 +93,24 @@ function clientOf(request: Request): string {
   return CLIENT_ID.test(id) ? id : "unknown";
 }
 
-function send(env: WorkerEnv, command: QuotaCommand): Promise<QuotaReply> {
+export type WaitUntil = (work: Promise<unknown>) => void;
+
+async function ask(env: WorkerEnv, command: QuotaCommand): Promise<QuotaReply> {
   const counter = env.QUOTA.get(env.QUOTA.idFromName("portraits"));
-  return withTimeout("Quota counter", QUOTA_TIMEOUT_MS, async (signal) => {
-    const response = await counter.fetch("https://quota/", {
-      method: "POST",
-      body: JSON.stringify(command),
-      signal,
-    });
-    return (await response.json()) as QuotaReply;
+  const response = await counter.fetch("https://quota/", {
+    method: "POST",
+    body: JSON.stringify(command),
   });
+  return (await response.json()) as QuotaReply;
+}
+
+/** Waits up to 5 seconds. The request itself is left running, because it may already have counted. */
+function within<T>(work: Promise<T>): Promise<T> {
+  return withTimeout("Quota counter", QUOTA_TIMEOUT_MS, () => work);
+}
+
+function send(env: WorkerEnv, command: QuotaCommand): Promise<QuotaReply> {
+  return within(ask(env, command));
 }
 
 function limitError(quota: PortraitQuota): ApiError {
@@ -134,18 +142,34 @@ export async function withPortrait<T>(
   request: Request,
   env: WorkerEnv,
   render: () => Promise<T>,
+  waitUntil: WaitUntil,
 ): Promise<T> {
   const client = clientOf(request);
-  const { granted, day, quota } = await send(env, { action: "take", client });
+  const taking = ask(env, { action: "take", client });
+  const { granted, day, quota } = await within(taking).catch((error: unknown) => {
+    // Nobody will get this portrait, so give it back if the count still goes through.
+    const giveBack = async (): Promise<void> => {
+      const late = await taking;
+      if (late.granted) await ask(env, { action: "refund", client, day: late.day });
+    };
+    waitUntil(giveBack().catch(() => undefined));
+    throw error;
+  });
   if (!granted) throw limitError(quota);
   try {
     return await render();
   } catch (error) {
-    await send(env, { action: "refund", client, day });
-    // Cloudflare's own allowance ran out first, so nobody has any portraits left today.
-    if (error instanceof ApiError && error.code === "SERVICE_LIMIT_REACHED") {
-      await send(env, { action: "exhaust", client });
-    }
+    const settle = async (): Promise<void> => {
+      await ask(env, { action: "refund", client, day });
+      // Cloudflare's own allowance ran out first, so nobody has any portraits left today.
+      if (error instanceof ApiError && error.code === "SERVICE_LIMIT_REACHED") {
+        await ask(env, { action: "exhaust", client });
+      }
+    };
+    const settling = settle();
+    waitUntil(settling.catch(() => undefined));
+    // The reader needs to hear why the painting failed, not that the refund was slow.
+    await within(settling).catch(() => undefined);
     throw error;
   }
 }

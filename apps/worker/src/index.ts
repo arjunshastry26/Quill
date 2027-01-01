@@ -3,6 +3,7 @@ import type { HealthResponse } from "@charviz/shared";
 import type { z } from "zod";
 import type { WorkerEnv } from "./env";
 import { readQuota, requireQuota, withPortrait } from "./quota";
+import type { WaitUntil } from "./quota";
 import { renderPortrait } from "./render";
 import {
   embedRequestSchema,
@@ -18,7 +19,7 @@ const MAX_FORM_BYTES = MAX_INPUT_IMAGE_BYTES + 64 * 1024;
 
 export { QuotaCounter } from "./quota";
 
-type Handler = (request: Request, env: WorkerEnv) => Promise<unknown>;
+type Handler = (request: Request, env: WorkerEnv, waitUntil: WaitUntil) => Promise<unknown>;
 
 /** The value for Access-Control-Allow-Origin, or null when the origin is not allowed. */
 function allowedOrigin(request: Request, env: WorkerEnv): string | null {
@@ -132,9 +133,9 @@ const POST_ROUTES: Record<string, Handler> = {
   },
   "/extract": async (request, env) =>
     extractCharacter(env, validate(extractRequestSchema, await readJson(request))),
-  "/render": async (request, env) => {
+  "/render": async (request, env, waitUntil) => {
     const body = validate(renderRequestSchema, await readForm(request));
-    return withPortrait(request, env, () => renderPortrait(env, body));
+    return withPortrait(request, env, () => renderPortrait(env, body), waitUntil);
   },
 };
 
@@ -152,6 +153,7 @@ async function route(
   request: Request,
   env: WorkerEnv,
   origin: string | null,
+  waitUntil: WaitUntil,
 ): Promise<Response> {
   const path = new URL(request.url).pathname.replace(/\/+$/, "") || "/";
   if (request.method === "GET" && path === "/health") return jsonResponse(health(env));
@@ -170,18 +172,23 @@ async function route(
   if (request.method !== "POST") {
     throw new ApiError(405, "METHOD_NOT_ALLOWED", "Use POST for this route.");
   }
-  return jsonResponse(await handler(request, env));
+  return jsonResponse(await handler(request, env, waitUntil));
 }
 
 export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+  async fetch(
+    request: Request,
+    env: WorkerEnv,
+    ctx?: { waitUntil: WaitUntil },
+  ): Promise<Response> {
+    const waitUntil: WaitUntil = (work) => ctx?.waitUntil(work);
     const id = requestId();
     const origin = allowedOrigin(request, env);
     if (request.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }), origin, id);
     }
     try {
-      return withCors(await route(request, env, origin), origin, id);
+      return withCors(await route(request, env, origin, waitUntil), origin, id);
     } catch (error) {
       if (error instanceof ApiError) return withCors(errorResponse(error, id), origin, id);
       console.error(`[${id}]`, error);
