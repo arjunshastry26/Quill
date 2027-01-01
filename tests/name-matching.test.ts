@@ -1,7 +1,12 @@
 import type { CharacterRecord } from "@charviz/shared";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mentionsName, rankCandidates } from "../apps/extension/src/background/pipeline";
+import { rankCandidates } from "../apps/extension/src/background/pipeline";
 import { normalizeText } from "../apps/extension/src/lib/filter";
+
+/** No similarity reaches 2, so only a character who is named in the text comes back. */
+function mentionsName(text: string, name: string): boolean {
+  return rankCandidates(text, zeroEmbedding, [makeCharacter("x", name)], 2).length === 1;
+}
 
 /** Reference implementation matching the original regex-only behavior. */
 function referenceMentionsName(text: string, name: string): boolean {

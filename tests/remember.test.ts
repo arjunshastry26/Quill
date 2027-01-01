@@ -922,6 +922,38 @@ describe("asking for something while another portrait is being painted", () => {
     expect(current()).toMatchObject({ status: "done", result: { mode: "new", name: "Ethan" } });
   });
 
+  it("uses it again for Try again after a failure", async () => {
+    await highlight(CLARA);
+    await bookmark();
+    const [clara] = await characters.getAllCharacters();
+    await panel({ type: "SET_REFERENCE", characterId: clara!.id });
+    offline = true;
+    await highlight(ETHAN);
+    expect(current().status).toBe("error");
+    offline = false;
+    await panel({ type: "VISUALIZE_ANYWAY", runId: current().runId });
+    expect(current().result).toMatchObject({ mode: "update", matchedName: "Clara" });
+    expect(state.getSnapshot().pinnedReference).toBeNull();
+  });
+
+  it("can bookmark a portrait again once its character is deleted", async () => {
+    await highlight(ETHAN);
+    await bookmark();
+    await highlight("Ethan came back with his hair cut short, in a patched green tunic.");
+    await bookmark();
+    const [ethan] = await characters.getAllCharacters();
+    await panel({ type: "DELETE_CHARACTER", characterId: ethan!.id });
+    expect(current().result).toMatchObject({
+      mode: "new",
+      matchedCharacterId: null,
+      matchedName: null,
+      savedCharacterId: null,
+      savedSeed: null,
+    });
+    await bookmark();
+    expect(await characters.getAllCharacters()).toHaveLength(1);
+  });
+
   it("keeps a pinned reference for the next request when a portrait could not be bookmarked", async () => {
     await highlight(CLARA);
     await bookmark();

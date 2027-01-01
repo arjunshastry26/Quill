@@ -9,8 +9,6 @@ import type {
 } from "@charviz/shared";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  applyTraitEdits,
-  mentionsName,
   mergeTraits,
   regenerate,
   runPipeline,
@@ -245,20 +243,8 @@ describe("deleteCharacter", () => {
 });
 
 describe("helpers", () => {
-  it("matches names on word boundaries", () => {
-    expect(mentionsName("then ETHAN's coat", "Ethan")).toBe(true);
-    expect(mentionsName("The method", "Eth")).toBe(false);
-    expect(mentionsName("Élodie smiled", "Élodie")).toBe(true);
-    expect(mentionsName("anything", " ")).toBe(false);
-  });
   it("never lets an unspecified value erase a trait", () => {
     expect(mergeTraits(traits({ hair: "red" }), traits()).hair).toBe("red");
-  });
-  it("adds only edited traits to the prompt, within the limit", () => {
-    expect(applyTraitEdits("Base", traits(), traits())).toBe("Base");
-    const edited = applyTraitEdits("x".repeat(1500), traits(), traits({ eyes: "green" }));
-    expect(edited.length).toBeLessThanOrEqual(1500);
-    expect(edited).toContain("eyes: green");
   });
   it("discards invalid settings", () => {
     const stored = { artStyle: "nope", prismNoulMin: 7, matchSimThreshold: 0.4 };

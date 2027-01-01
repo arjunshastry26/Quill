@@ -367,6 +367,26 @@ export function failRun(runId: string, error: unknown): void {
   });
 }
 
+/** Turns portraits of a deleted character into new ones, so that they can be bookmarked again. */
+export function detachRuns(characterId: string): void {
+  const detach = <T extends PipelineState | null>(run: T): T => {
+    const result = run?.result;
+    if (!run || !result) return run;
+    const saved = result.savedCharacterId === characterId;
+    const matched = result.matchedCharacterId === characterId;
+    if (!saved && !matched) return run;
+    return {
+      ...run,
+      result: {
+        ...result,
+        ...(saved ? { savedCharacterId: null, savedSeed: null } : {}),
+        ...(matched ? { mode: "new", matchedCharacterId: null, matchedName: null } : {}),
+      },
+    };
+  };
+  patchState({ current: detach(snapshot.current), history: snapshot.history.map(detach) });
+}
+
 /** Adds a finished portrait to the unsaved ones without replacing what is on screen. */
 export function addUnsaved(state: PipelineState): void {
   const remaining = snapshot.history.filter((entry) => entry.runId !== state.runId);

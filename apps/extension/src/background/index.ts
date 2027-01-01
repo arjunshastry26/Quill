@@ -52,6 +52,7 @@ import {
   addUnsaved,
   checkScanOff,
   clearUnsaved,
+  detachRuns,
   dropUnsaved,
   failRun,
   findAsked,
@@ -306,15 +307,21 @@ async function run(
 }
 
 /** Runs a new request. A pinned reference goes to the first one made after it was chosen. */
-async function runNew(input: PipelineInput, reuse: boolean): Promise<PipelineState> {
+async function runNew(
+  input: PipelineInput,
+  reuse: boolean,
+  options: RunOptions = {},
+): Promise<PipelineState> {
   const { pinnedReference } = getSnapshot();
   const key = passageKey(input);
-  if (!pinnedReference || (pinnedReference.usedFor ?? key) !== key) return run(input, {}, reuse);
+  if (!pinnedReference || (pinnedReference.usedFor ?? key) !== key) {
+    return run(input, options, reuse);
+  }
   const { id, name } = pinnedReference;
   patchState({ pinnedReference: { id, name, usedFor: key } });
   let done = false;
   try {
-    const state = await run(input, { referenceId: id });
+    const state = await run(input, { ...options, referenceId: id });
     done = state.status === "done";
     return state;
   } finally {
@@ -538,7 +545,7 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
     case "VISUALIZE_ANYWAY": {
       const { input, skip } = requireRun(message.runId);
       // The extractor already declined this passage once, so asking again needs a firm request.
-      await run(input, { bypassChecks: true, forceNew: skip?.kind === "extract" });
+      await runNew(input, false, { bypassChecks: true, forceNew: skip?.kind === "extract" });
       return null;
     }
     case "FORCE_NEW":
@@ -582,6 +589,7 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await lanes.enqueue("save", async () => {
         await deleteCharacter(message.characterId);
         void forgetCharacter(message.characterId);
+        detachRuns(message.characterId);
         const { pinnedReference, codexRevision } = getSnapshot();
         patchState({
           codexRevision: codexRevision + 1,
