@@ -13,7 +13,14 @@ const REREAD_MS = 5000;
 /** Re-reads a page that reports no change, for text that only a style sheet or the pointer reveals. */
 const QUIET_REREAD_MS = 30_000;
 /** What can reveal text that is already on the page, besides any change of an attribute. */
-const REVEALING_EVENTS = ["click", "resize", "hashchange"];
+const REVEALING_EVENTS = [
+  "click",
+  "resize",
+  "hashchange",
+  "toggle",
+  "transitionend",
+  "animationend",
+];
 /** Time for a page that fades out and in to finish turning. */
 const SETTLE_MS = 800;
 /** Less story text than this means the chapter is probably drawn as images. */

@@ -366,7 +366,7 @@ it("reads again at once when text was replaced where the page does not report it
   expect(page.reads).toBe(1);
 });
 
-it.each(["class", "data-page", "click", "resize", "load"])("looks for text that a %s revealed within 5 seconds", async (cause) => {
+it.each(["class", "data-page", "click", "resize", "load", "animationend"])("looks for text that a %s revealed within 5 seconds", async (cause) => {
   page.units = chapter(3);
   scanner.start();
   await wait(1_200);
