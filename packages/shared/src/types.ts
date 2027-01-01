@@ -151,7 +151,7 @@ export interface ApiErrorBody {
   requestId: string;
 }
 
-/* ---------- Settings & usage ---------- */
+/* ---------- Settings ---------- */
 
 export type ArtStyleId =
   | "illustrated_fantasy"
@@ -179,19 +179,6 @@ export interface Settings extends Thresholds {
   theme: "dark" | "light";
   /** Maps an automatically derived novel key to the user's preferred key. */
   novelOverrides: Record<string, string>;
-}
-
-export interface SarvamUsage {
-  prismInputTokens: number;
-  embedInputTokens: number;
-  chatInputTokens: number;
-  chatCachedTokens: number;
-  chatOutputTokens: number;
-}
-
-export interface UsageTotals {
-  neurons: { day: string; used: number };
-  sarvam: SarvamUsage;
 }
 
 /* ---------- Pipeline state ---------- */

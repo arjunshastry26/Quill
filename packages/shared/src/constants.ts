@@ -50,15 +50,6 @@ export const NEURONS_PER_OUTPUT_TILE = 26.05;
 /** Cost of one 512x512 reference tile (edits stay below 512x512 per flux-2-klein-4b limits). */
 export const NEURONS_PER_INPUT_IMAGE = 5.37;
 
-/** Introductory 2026 rates in INR per one million tokens, excluding GST. */
-export const SARVAM_INR_PER_MILLION = {
-  prismInput: 4,
-  embedInput: 2,
-  chatInput: 10,
-  chatCachedInput: 0.25,
-  chatOutput: 25,
-} as const;
-
 /* ---------- Embedding prefixes ---------- */
 
 export const EMBED_PREFIXES: Record<EmbedPrefixMode, string> = {

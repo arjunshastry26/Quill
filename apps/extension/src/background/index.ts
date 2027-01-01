@@ -25,7 +25,6 @@ import { getClientId } from "../lib/clientId";
 import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
-import { recordUsage } from "../lib/usage";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
@@ -56,7 +55,6 @@ async function createDeps(publish: (state: PipelineState) => void): Promise<Pipe
     settings,
     api: createApiClient({ ...settings, clientId: await getClientId() }),
     images: { toStorageWebp, toEditJpeg },
-    recordUsage,
     publish,
   };
 }
