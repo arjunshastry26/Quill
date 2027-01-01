@@ -46,4 +46,14 @@ describe("updateSettings", () => {
       proxyToken: "mine",
     });
   });
+  it("moves readers off the retired Worker, and does not save its successor", async () => {
+    const retired = "https://charviz-proxy.pidapa-indira.workers.dev";
+    stored = { [SETTINGS_KEY]: { proxyUrl: retired, proxyToken: "", theme: "light" } };
+    buildWith("https://deployed.test", "");
+    expect(await getSettings()).toMatchObject({ proxyUrl: "https://deployed.test", theme: "light" });
+    await updateSettings({ autoSave: true });
+    expect(stored[SETTINGS_KEY]).not.toHaveProperty("proxyUrl");
+    buildWith("https://next.test", "");
+    expect(await getSettings()).toMatchObject({ proxyUrl: "https://next.test", autoSave: true });
+  });
 });

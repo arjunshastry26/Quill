@@ -5,7 +5,7 @@
 **Highlight a description in any English webnovel, and CharViz paints the character beside the page.**<br />
 When their look changes in a later chapter, the portrait changes with them.
 
-![Version 1.4.1](https://img.shields.io/badge/Version-1.4.1-e7b35a?style=for-the-badge&labelColor=1b2230)
+![Version 1.4.2](https://img.shields.io/badge/Version-1.4.2-e7b35a?style=for-the-badge&labelColor=1b2230)
 ![Chrome Manifest V3](https://img.shields.io/badge/Chrome-Manifest_V3-e7b35a?style=for-the-badge&logo=googlechrome&logoColor=e7b35a&labelColor=1b2230)
 ![TypeScript strict](https://img.shields.io/badge/TypeScript-Strict-e7b35a?style=for-the-badge&logo=typescript&logoColor=e7b35a&labelColor=1b2230)
 ![Runs on Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-e7b35a?style=for-the-badge&logo=cloudflare&logoColor=e7b35a&labelColor=1b2230)
