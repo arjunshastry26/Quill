@@ -2,7 +2,7 @@ import type { ParagraphMark } from "@charviz/shared";
 import { rangeOf, withUnitRange } from "./extractor";
 import type { TextUnit } from "./extractor";
 
-const MARK_ATTRIBUTE = "data-charviz-id";
+export const MARK_ATTRIBUTE = "data-charviz-id";
 const HIGHLIGHT = "charviz-mark";
 const STYLE_ID = "charviz-marks";
 

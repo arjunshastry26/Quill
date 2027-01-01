@@ -7,9 +7,16 @@ const unit = vi.hoisted(() => ({
   pieces: [{ node: { isConnected: true } }],
 }));
 vi.mock("../apps/extension/src/content/extractor", () => ({
-  findUnits: () => [unit],
+  readPage: () => ({ units: [unit], hasHiddenParts: false }),
   guessChapter: () => "",
   isOnScreen: () => true,
+  keepPlaces: () => undefined,
+  Lookout: class {
+    begin() {}
+    mayShow() {
+      return true;
+    }
+  },
   unitContext: () => "",
 }));
 
@@ -21,8 +28,19 @@ beforeEach(() => {
   answers = [];
   scanned = [];
   vi.useFakeTimers();
-  vi.stubGlobal("window", globalThis);
-  vi.stubGlobal("document", { hidden: false, body: {} });
+  const nothing = () => undefined;
+  vi.stubGlobal("window", {
+    setInterval: globalThis.setInterval,
+    addEventListener: nothing,
+    removeEventListener: nothing,
+  });
+  vi.stubGlobal("document", {
+    hidden: false,
+    body: {},
+    documentElement: {},
+    addEventListener: nothing,
+    removeEventListener: nothing,
+  });
   vi.stubGlobal(
     "MutationObserver",
     class {
