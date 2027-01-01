@@ -15,10 +15,15 @@ declare global {
   var charvizInstance: { alive(): boolean; dispose(): void } | undefined;
 }
 
-function applyMark(mark: ParagraphMark): void {
-  const text = normalizeText(mark.text);
-  const unit = findUnits().find((candidate) => candidate.text.includes(text));
-  if (unit) markUnit(unit, mark);
+function applyMarks(marks: ParagraphMark[]): void {
+  if (marks.length === 0) return;
+  // Reading the page is the slow part. Marking changes no text, so one reading serves them all.
+  const units = findUnits();
+  for (const mark of marks) {
+    const text = normalizeText(mark.text);
+    const unit = units.find((candidate) => candidate.text.includes(text));
+    if (unit) markUnit(unit, mark);
+  }
 }
 
 function start(): void {
@@ -50,7 +55,7 @@ function start(): void {
         respond(readSelection());
         break;
       case "MARK_PARAGRAPH":
-        applyMark(message.mark);
+        applyMarks([message.mark]);
         respond(null);
         break;
     }
@@ -73,7 +78,7 @@ function start(): void {
 
   void send<ContentReadyReply>({ type: "CONTENT_READY" }).then((reply) => {
     if (!reply) return;
-    reply.marks.forEach(applyMark);
+    applyMarks(reply.marks);
     if (reply.autoScan) scanner.start();
   });
 }
