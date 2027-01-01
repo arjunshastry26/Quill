@@ -4,6 +4,7 @@ import type {
   ParagraphMark,
 } from "@charviz/shared";
 import { normalizeText } from "../lib/filter";
+import { backgroundNeeded } from "../lib/pages";
 import { AutoScanner } from "./autoscan";
 import { findUnits } from "./extractor";
 import { characterAt, markUnit } from "./marks";
@@ -76,7 +77,8 @@ function start(): void {
     },
   };
 
-  void send<ContentReadyReply>({ type: "CONTENT_READY" }).then((reply) => {
+  void backgroundNeeded(location.href).then(async (needed) => {
+    const reply = needed ? await send<ContentReadyReply>({ type: "CONTENT_READY" }) : null;
     if (!reply) return;
     applyMarks(reply.marks);
     if (reply.autoScan) scanner.start();

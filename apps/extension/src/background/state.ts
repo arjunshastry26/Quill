@@ -5,6 +5,7 @@ import type {
   PipelineInput,
   PipelineState,
 } from "@charviz/shared";
+import { SCAN_OFF } from "../lib/pages";
 
 const STATE_KEY = "charviz_state";
 const SCAN_KEY = "charviz_scan";
@@ -130,6 +131,24 @@ export function flushState(): Promise<void> {
   return outbox.then(() => undefined);
 }
 
+/** What `SCAN_OFF` is known to be. Undefined until it has been written. */
+let scanOff: boolean | undefined;
+
+/** Tells pages whether any tab is scanning, so that the others need not start the background. */
+async function storeScanOff(autoScan: ExtensionSnapshot["autoScan"]): Promise<void> {
+  const off = !Object.values(autoScan).some((stats) => stats.enabled);
+  if (off === scanOff) return;
+  scanOff = undefined;
+  if (off) await chrome.storage.local.set({ [SCAN_OFF]: true });
+  else await chrome.storage.local.remove(SCAN_OFF);
+  scanOff = off;
+}
+
+/** Corrects `SCAN_OFF` after a restart, which ends all scanning without a word. */
+export function checkScanOff(): void {
+  outbox = outbox.then(() => storeScanOff(snapshot.autoScan)).catch(console.error);
+}
+
 /** Over quota: drop oldest unsaved portraits from history until the write succeeds. */
 async function retryWithoutOldest(items: Record<string, unknown>): Promise<boolean> {
   while (snapshot.history.length > 0) {
@@ -183,6 +202,8 @@ export function patchState(patch: Partial<ExtensionSnapshot>): void {
       const removeGone = async () => {
         if (gone.length > 0) await chrome.storage.session.remove(gone).catch(console.error);
       };
+      // Before the listeners below tell the panel that scanning is on.
+      if (patch.autoScan) await storeScanOff(patch.autoScan).catch(console.error);
       try {
         // The new state first: if Chrome stops us in between, a spare portrait is left, not a missing one.
         await chrome.storage.session.set(items).catch(async (error) => {

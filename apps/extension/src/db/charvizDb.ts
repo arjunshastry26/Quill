@@ -1,6 +1,7 @@
 import type { CharacterRecord, SeenParagraphRecord } from "@charviz/shared";
 import { openDB } from "idb";
 import type { DBSchema, IDBPDatabase } from "idb";
+import { changeListed } from "./pages";
 
 interface CharvizSchema extends DBSchema {
   seen_paragraphs: {
@@ -14,6 +15,8 @@ interface CharvizSchema extends DBSchema {
     indexes: { by_novel: string; by_updated: number };
   };
 }
+
+const SOURCES_PER_READ = 100;
 
 let connection: Promise<IDBPDatabase<CharvizSchema>> | null = null;
 
@@ -88,8 +91,32 @@ export async function getAllCharacters(): Promise<CharacterRecord[]> {
   return (await (await db()).getAllFromIndex("characters", "by_updated")).reverse();
 }
 
+/** Changes whenever a character is added, updated or deleted. Reads no characters. */
+export async function getCharactersStamp(): Promise<string> {
+  const { store } = (await db()).transaction("characters");
+  const newest = store.index("by_updated").openKeyCursor(null, "prev");
+  const [count, cursor] = await Promise.all([store.count(), newest]);
+  return `${count}:${cursor?.key ?? 0}`;
+}
+
+/** Where every character was found. Read in parts, so that a page waiting for its marks gets a turn. */
+export async function getCharacterSources(): Promise<{ id: string; sourceUrl: string }[]> {
+  const sources: { id: string; sourceUrl: string }[] = [];
+  const database = await db();
+  let part = await database.getAll("characters", null, SOURCES_PER_READ);
+  while (part.length > 0) {
+    for (const { id, sourceUrl } of part) sources.push({ id, sourceUrl });
+    const last = part[part.length - 1]?.id;
+    part = await database.getAll("characters", IDBKeyRange.lowerBound(last, true), SOURCES_PER_READ);
+  }
+  return sources;
+}
+
 export async function putCharacter(character: CharacterRecord): Promise<void> {
-  await (await db()).put("characters", character);
+  const { id, sourceUrl } = character;
+  const from = (await getCharacter(id))?.sourceUrl;
+  const write = async () => void (await (await db()).put("characters", character));
+  await changeListed({ id, from, to: sourceUrl }, write, getCharactersStamp);
 }
 
 /** Starts a novel's cache over once it holds more than `max` entries, so it cannot grow forever. */
@@ -102,6 +129,7 @@ export async function trimSeen(novelKey: string, max: number): Promise<void> {
 export async function deleteCharacter(id: string): Promise<void> {
   const character = await getCharacter(id);
   if (!character) return;
-  await (await db()).delete("characters", id);
+  const write = async () => (await db()).delete("characters", id);
+  await changeListed({ id, from: character.sourceUrl, to: undefined }, write, getCharactersStamp);
   await clearSeen(character.novelKey, id);
 }
