@@ -44,8 +44,18 @@ let writes: Promise<unknown> = Promise.resolve();
 /** Applies a change. Calls are serialized so quick successive edits do not overwrite each other. */
 export function updateSettings(patch: Partial<Settings>): Promise<Settings> {
   const next = writes.then(async () => {
-    const settings = normalizeSettings({ ...(await getSettings()), ...patch });
-    await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+    const raw = (await chrome.storage.local.get(SETTINGS_KEY))[SETTINGS_KEY];
+    const prev = typeof raw === "object" && raw !== null ? (raw as Partial<Settings>) : {};
+    const settings = normalizeSettings({ ...prev, ...patch });
+    const toStore: Partial<Settings> = { ...settings };
+    // Avoid persisting env-derived defaults so future rebuilds can update the proxy URL or token.
+    if (!(typeof prev.proxyUrl === "string" && prev.proxyUrl.trim()) && !("proxyUrl" in patch)) {
+      delete toStore.proxyUrl;
+    }
+    if (!(typeof prev.proxyToken === "string" && prev.proxyToken.trim()) && !("proxyToken" in patch)) {
+      delete toStore.proxyToken;
+    }
+    await chrome.storage.local.set({ [SETTINGS_KEY]: toStore });
     return settings;
   });
   writes = next.catch(() => undefined);

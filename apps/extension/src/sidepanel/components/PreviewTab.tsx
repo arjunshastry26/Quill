@@ -1,6 +1,5 @@
-import { SAMPLE_PASSAGE, TRAIT_KEYS } from "@charviz/shared";
+import { SAMPLE_PASSAGE } from "@charviz/shared";
 import type {
-  CharacterTraits,
   PipelineResult,
   PipelineState,
 } from "@charviz/shared";
@@ -10,7 +9,6 @@ import { quotaMessage } from "./QuotaBar";
 
 interface Draft {
   name: string;
-  traits: CharacterTraits;
   imagePrompt: string;
   useReference: boolean;
 }
@@ -18,7 +16,6 @@ interface Draft {
 function toDraft(result: PipelineResult): Draft {
   return {
     name: result.name,
-    traits: result.traits,
     imagePrompt: result.imagePrompt,
     useReference: result.mode === "update",
   };
@@ -46,14 +43,6 @@ function ResultCard({
     const after = toDraft(result);
     setDraft((edits) => ({
       name: edits.name === before.name ? after.name : edits.name,
-      traits: Object.fromEntries(
-        TRAIT_KEYS.map((key) => [
-          key,
-          edits.traits[key] === before.traits[key]
-            ? after.traits[key]
-            : edits.traits[key],
-        ]),
-      ) as unknown as CharacterTraits,
       imagePrompt:
         edits.imagePrompt === before.imagePrompt
           ? after.imagePrompt
@@ -62,9 +51,7 @@ function ResultCard({
     }));
   }, [result]);
 
-  const edited =
-    draft.name !== result.name ||
-    TRAIT_KEYS.some((key) => draft.traits[key] !== result.traits[key]);
+  const edited = draft.name !== result.name;
   const saved =
     result.savedCharacterId !== null &&
     result.savedSeed === result.seed &&
@@ -112,7 +99,7 @@ function ResultCard({
               type: "SAVE_RESULT",
               runId,
               name: draft.name,
-              traits: draft.traits,
+              traits: result.traits,
             })
           }
         >
@@ -126,7 +113,14 @@ function ResultCard({
           type="button"
           className="btn"
           disabled={busy || noneLeft}
-          onClick={() => void command({ type: "REGENERATE", runId, ...draft })}
+          onClick={() =>
+            void command({
+              type: "REGENERATE",
+              runId,
+              ...draft,
+              traits: result.traits,
+            })
+          }
         >
           Regenerate
         </button>

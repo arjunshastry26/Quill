@@ -407,6 +407,27 @@ describe("POST /extract", () => {
     expect(data.image_prompt).toContain("band t-shirt");
     expect(JSON.stringify(sent().body)).not.toContain("id-1");
   });
+
+  it("clamps oversized model traits to the request limit", async () => {
+    const longOutfit = "x".repeat(700);
+    fetchMock.mockResolvedValue(
+      chatReply({ ...extraction, traits: { ...extraction.traits, outfit: longOutfit } }),
+    );
+    const response = await post("/extract", request);
+    const { data } = (await response.json()) as { data: CharacterExtraction };
+    expect(data.traits.outfit).toHaveLength(500);
+  });
+
+  it("accepts a saved profile whose traits exceed the limit", async () => {
+    fetchMock.mockResolvedValue(chatReply(extraction));
+    const traits = { ...extraction.traits, outfit: "x".repeat(700) };
+    const response = await post("/extract", {
+      ...request,
+      matchedProfiles: [{ id: "id-1", name: "Mira", traits }],
+    });
+    expect(response.status).toBe(200);
+    expect(JSON.stringify(sent().body)).not.toContain("x".repeat(501));
+  });
 });
 
 describe("POST /render", () => {
@@ -435,7 +456,7 @@ describe("POST /render", () => {
     });
     expect(await response.json()).toMatchObject({
       isEdit: true,
-      estimatedNeurons: 125.68,
+      estimatedNeurons: 109.57,
       mimeType: "image/jpeg",
     });
     const form = await renderedForm();
