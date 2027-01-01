@@ -1,5 +1,5 @@
 import type { ParagraphMark } from "@charviz/shared";
-import { rangeOf } from "./extractor";
+import { rangeOf, withUnitRange } from "./extractor";
 import type { TextUnit } from "./extractor";
 
 const MARK_ATTRIBUTE = "data-charviz-id";
@@ -24,14 +24,18 @@ function addStyles(): void {
 export function markUnit(unit: TextUnit, mark: ParagraphMark): void {
   // Frames and shadow roots do not receive this document's styles or clicks.
   if (unit.block.getRootNode() !== document) return;
-  const range = rangeOf(unit);
-  if (!range) return;
+  const ownsBlock = withUnitRange(
+    unit,
+    (range) => range.toString().trim() === (unit.block.textContent ?? "").trim(),
+  );
+  if (ownsBlock === undefined) return;
   addStyles();
-  const ownsBlock = range.toString().trim() === (unit.block.textContent ?? "").trim();
   if (ownsBlock) {
     unit.block.setAttribute(MARK_ATTRIBUTE, mark.characterId);
     return;
   }
+  const range = rangeOf(unit);
+  if (!range) return;
   ranges.set(unit.text, { range, characterId: mark.characterId });
   CSS.highlights.set(HIGHLIGHT, new Highlight(...Array.from(ranges.values(), (entry) => entry.range)));
 }
