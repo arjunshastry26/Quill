@@ -23,10 +23,8 @@ import {
   getCharacter,
   getCharactersByNovel,
 } from "../apps/extension/src/db/charvizDb";
-import { exportCodex, importCodex } from "../apps/extension/src/db/portability";
 import { ApiClientError } from "../apps/extension/src/lib/apiClient";
 import { normalizeSettings } from "../apps/extension/src/lib/settings";
-import { addUsage, currentUsage, estimateSarvamInr } from "../apps/extension/src/lib/usage";
 
 const traits = (patch: Partial<CharacterTraits> = {}): CharacterTraits => ({
   hair: "unspecified",
@@ -68,7 +66,6 @@ const answers = (noul = 0.96): GateAnswers => ({
 let novel = 0;
 let input: PipelineInput;
 const api = {
-  health: vi.fn(),
   quota: vi.fn(),
   gate: vi.fn(),
   embed: vi.fn(),
@@ -83,7 +80,6 @@ const deps: PipelineDeps = {
     toStorageWebp: async (blob) => new Blob([blob], { type: "image/webp" }),
     toEditJpeg: async (blob) => new Blob([blob], { type: "image/jpeg" }),
   },
-  recordUsage: async () => undefined,
   publish: (state) => void published.push(state),
 };
 
@@ -230,30 +226,21 @@ describe("saveResult", () => {
   });
 });
 
-describe("portability", () => {
-  it("round-trips a character and rejects bad entries", async () => {
+describe("deleteCharacter", () => {
+  it("removes only that character and lets its passage be visualized again", async () => {
     const saved = await runAndSave();
     const id = saved.result?.savedCharacterId as string;
-    const codex = JSON.parse(await exportCodex()) as { characters: Record<string, unknown>[] };
-    const before = await getCharacter(id);
+    api.embed.mockResolvedValueOnce({ embedding: vector(0.1), usage: { prompt_tokens: 1 } });
+    const other = await runAndSave({ text: "Mara waited in a long grey coat, her hair cropped." });
+
     await deleteCharacter(id);
     expect(await getCharacter(id)).toBeUndefined();
+    const remaining = (await getAllCharacters()).map((character) => character.id);
+    expect(remaining).not.toContain(id);
+    expect(remaining).toContain(other.result?.savedCharacterId);
 
-    const total = codex.characters.length;
-    codex.characters.push({ id: "bad" });
-    codex.characters.push({
-      ...codex.characters.find((entry) => entry.id === id),
-      id: "link",
-      sourceUrl: "javascript:alert(1)",
-    });
-    const summary = await importCodex(JSON.stringify(codex));
-    expect(summary).toEqual({ imported: 2, unchanged: total - 1, invalid: 1 });
-    const after = await getCharacter(id);
-    expect(after?.embedding).toEqual(before?.embedding);
-    expect(await after?.imageBlob.text()).toBe(await before?.imageBlob.text());
-    expect((await getCharacter("link"))?.sourceUrl).toBe("");
-    expect((await getAllCharacters()).length).toBe(total + 1);
-    await expect(importCodex("{}")).rejects.toThrow("not a CharViz Codex export");
+    expect((await runPipeline(other.input, {}, deps)).skip?.kind).toBe("seen");
+    expect((await runPipeline(input, {}, deps)).status).toBe("done");
   });
 });
 
@@ -272,17 +259,6 @@ describe("helpers", () => {
     const edited = applyTraitEdits("x".repeat(1500), traits(), traits({ eyes: "green" }));
     expect(edited.length).toBeLessThanOrEqual(1500);
     expect(edited).toContain("eyes: green");
-  });
-  it("counts cached tokens once and resets Neurons each UTC day", () => {
-    const day1 = Date.UTC(2026, 0, 1, 23, 59);
-    const totals = addUsage(currentUsage(undefined, day1), {
-      neurons: 104.2,
-      chat: { prompt_tokens: 1_000_000, cached_tokens: 400_000, completion_tokens: 1_000_000 },
-    });
-    expect(estimateSarvamInr(totals.sarvam).total).toBeCloseTo(6 + 0.1 + 25);
-    expect(currentUsage(totals, day1).neurons.used).toBe(104.2);
-    expect(currentUsage(totals, day1 + 120_000).neurons.used).toBe(0);
-    expect(currentUsage(totals, day1 + 120_000).sarvam).toEqual(totals.sarvam);
   });
   it("discards invalid settings", () => {
     const stored = { artStyle: "nope", prismNoulMin: 7, matchSimThreshold: 0.4 };
