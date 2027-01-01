@@ -232,6 +232,8 @@ export const CodexTab = memo(function CodexTab(props: {
   if (!characters) return <p className="text-soft">Loading…</p>;
 
   const open = characters.find((character) => character.id === props.openId);
+  // The chosen novel leaves the list with its last character, so go back to the default one.
+  if (chosenNovel !== null && !novels.includes(chosenNovel)) setChosenNovel(null);
 
   return (
     <div className="space-y-3">
