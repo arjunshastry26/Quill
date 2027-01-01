@@ -92,6 +92,12 @@ export async function putCharacter(character: CharacterRecord): Promise<void> {
   await (await db()).put("characters", character);
 }
 
+/** Starts a novel's cache over once it holds more than `max` entries, so it cannot grow forever. */
+export async function trimSeen(novelKey: string, max: number): Promise<void> {
+  const range = IDBKeyRange.bound(`${novelKey}:`, `${novelKey};`, false, true);
+  if ((await (await db()).count("seen_paragraphs", range)) > max) await clearSeen(novelKey);
+}
+
 /** Deletes a character and the cache entries that refer to it. */
 export async function deleteCharacter(id: string): Promise<void> {
   const character = await getCharacter(id);
