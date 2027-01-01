@@ -55,15 +55,13 @@ export async function putSeen(record: SeenParagraphRecord): Promise<void> {
  * Removes a novel's cache entries, or only those that point at `characterId`. Works on the primary
  * keys themselves, because Chrome's secondary index still steps over every tombstone from earlier deletes.
  */
-export async function clearSeen(novelKey: string, characterId?: string): Promise<number> {
+export async function clearSeen(novelKey: string, characterId?: string): Promise<void> {
   const tx = (await db()).transaction("seen_paragraphs", "readwrite");
   // Keys are `${novelKey}:${hash}`, and `;` immediately follows `:` in UTF-16 code-unit order.
   const range = IDBKeyRange.bound(`${novelKey}:`, `${novelKey};`, false, true);
   // Another novel named `${novelKey}:...` has keys inside this same range and appears in `by_novel`.
   const shared = (await tx.store.index("by_novel").getKey(range)) !== undefined;
-  let removed: number;
   if (characterId === undefined && !shared) {
-    removed = await tx.store.count(range);
     await tx.store.delete(range);
   } else {
     const stale = (await tx.store.getAll(range)).filter(
@@ -71,11 +69,9 @@ export async function clearSeen(novelKey: string, characterId?: string): Promise
         entry.novelKey === novelKey &&
         (characterId === undefined || entry.characterId === characterId),
     );
-    removed = stale.length;
     await Promise.all(stale.map((entry) => tx.store.delete(entry.key)));
   }
   await tx.done;
-  return removed;
 }
 
 export async function getCharacter(id: string): Promise<CharacterRecord | undefined> {

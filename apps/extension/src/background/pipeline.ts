@@ -149,6 +149,7 @@ function foldCase(text: string): string {
   return text.toLowerCase().toUpperCase();
 }
 
+/** Case-insensitive whole-word search that also works for non-ASCII names. */
 function matchesName(text: string, foldedText: string, name: string): boolean {
   const trimmed = normalizeText(name);
   if (!trimmed) return false;
@@ -156,11 +157,6 @@ function matchesName(text: string, foldedText: string, name: string): boolean {
   if (!foldedText.includes(foldCase(trimmed))) return false;
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(text);
-}
-
-/** Case-insensitive whole-word search that also works for non-ASCII names. */
-export function mentionsName(text: string, name: string): boolean {
-  return matchesName(text, foldCase(text), name);
 }
 
 export interface RankedCharacter {
@@ -208,23 +204,6 @@ export function mergeTraits(known: CharacterTraits, incoming: CharacterTraits): 
     if (isSpecified(incoming[key])) merged[key] = incoming[key];
   }
   return merged;
-}
-
-/** Adds edited traits to a prompt, shortening the original text rather than the edits. */
-export function applyTraitEdits(
-  prompt: string,
-  before: CharacterTraits,
-  after: CharacterTraits,
-): string {
-  const changes = TRAIT_KEYS.filter(
-    (key) => after[key].trim() !== before[key].trim() && isSpecified(after[key]),
-  ).map((key) => `${key}: ${after[key].trim()}`);
-  if (changes.length === 0) return prompt.trim().slice(0, MAX_PROMPT_CHARS);
-  const suffix = ` Corrected details that override the above: ${changes.join("; ")}.`.slice(
-    0,
-    MAX_PROMPT_CHARS / 2,
-  );
-  return prompt.trim().slice(0, MAX_PROMPT_CHARS - suffix.length) + suffix;
 }
 
 async function renderInto(
@@ -481,11 +460,7 @@ export async function regenerate(
     ...previous,
     name: request.name.trim() || previous.name,
     traits: request.traits,
-    imagePrompt: applyTraitEdits(
-      request.imagePrompt.trim() || previous.imagePrompt,
-      previous.traits,
-      request.traits,
-    ),
+    imagePrompt: (request.imagePrompt.trim() || previous.imagePrompt).slice(0, MAX_PROMPT_CHARS),
     seed: randomSeed(),
   };
   const run = new Run({ ...state, status: "running", error: null, skip: null }, deps);

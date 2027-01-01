@@ -10,19 +10,16 @@ async function referenceClearSeen(
   db: IDBPDatabase,
   novelKey: string,
   characterId?: string,
-): Promise<number> {
+): Promise<void> {
   const tx = db.transaction("seen_paragraphs", "readwrite");
-  let removed = 0;
   let cursor = await tx.store.index("by_novel").openCursor(novelKey);
   while (cursor) {
     if (characterId === undefined || cursor.value.characterId === characterId) {
       await cursor.delete();
-      removed += 1;
     }
     cursor = await cursor.continue();
   }
   await tx.done;
-  return removed;
 }
 
 function seenRow(novelKey: string, hash: string, characterId?: string): SeenParagraphRecord {
@@ -47,17 +44,17 @@ const hexHash = (): string => Array.from({ length: 64 }, () => HEX[rand(16)]).jo
 const PARTS = [":", ";", "!", "0", "9", "a", "f", "g", "x", " ", "2", "é", "\u{1F409}", ":a", ": Part 2", hexHash()];
 
 describe("clearSeen", () => {
-  it("returns 0 and leaves nothing stray on an empty store or missing novel", async () => {
+  it("leaves nothing stray on an empty store or missing novel", async () => {
     await clearSeen("warm-up");
     const db = await openDB("charviz_db");
     await db.clear("seen_paragraphs");
 
-    expect(await clearSeen("missing")).toBe(0);
-    expect(await clearSeen("missing", "char-1")).toBe(0);
+    await clearSeen("missing");
+    await clearSeen("missing", "char-1");
     expect(await db.getAllKeys("seen_paragraphs")).toEqual([]);
   });
 
-  it("never deletes prefix collisions or neighbouring novels and returns exact counts", async () => {
+  it("never deletes prefix collisions or neighbouring novels", async () => {
     await clearSeen("warm-up");
     const db = await openDB("charviz_db");
     await db.clear("seen_paragraphs");
@@ -72,7 +69,7 @@ describe("clearSeen", () => {
     ];
     for (const row of rows) await putSeen(row);
 
-    expect(await clearSeen("novel1", "c1")).toBe(1);
+    await clearSeen("novel1", "c1");
     expect(await db.getAllKeys("seen_paragraphs")).toEqual([
       seenKey("novel10", "c".repeat(64)),
       seenKey("novel1:2", "e".repeat(64)),
@@ -81,7 +78,7 @@ describe("clearSeen", () => {
       seenKey("novel1;", "f".repeat(64)),
     ]);
 
-    expect(await clearSeen("novel1")).toBe(1);
+    await clearSeen("novel1");
     expect(await db.getAllKeys("seen_paragraphs")).toEqual([
       seenKey("novel10", "c".repeat(64)),
       seenKey("novel1:2", "e".repeat(64)),
@@ -89,16 +86,16 @@ describe("clearSeen", () => {
       seenKey("novel1;", "f".repeat(64)),
     ]);
 
-    // Clearing a novel with no colon neighbours takes the fast range-delete path and returns exact count.
-    expect(await clearSeen("novel10")).toBe(1);
-    expect(await clearSeen("novel1;")).toBe(1);
+    // Clearing a novel with no colon neighbours takes the fast range-delete path.
+    await clearSeen("novel10");
+    await clearSeen("novel1;");
     expect(await db.getAllKeys("seen_paragraphs")).toEqual([
       seenKey("novel1:2", "e".repeat(64)),
       seenKey("novel1:", "d".repeat(64)),
     ]);
   });
 
-  it("matches reference cursor deletion for hostile novel names and return counts", async () => {
+  it("matches reference cursor deletion for hostile novel names", async () => {
     await clearSeen("warm-up");
     const db = await openDB("charviz_db");
     let neighbours = 0;
@@ -118,11 +115,11 @@ describe("clearSeen", () => {
       const target = list[rand(list.length)] as string;
       const characterId = rand(3) ? undefined : `c${rand(3)}`;
 
-      const run = async (clear: () => Promise<number>) => {
+      const run = async (clear: () => Promise<void>) => {
         await db.clear("seen_paragraphs");
         for (const row of rows) await putSeen(row);
-        const removed = await clear();
-        return { removed, left: await db.getAllKeys("seen_paragraphs") };
+        await clear();
+        return db.getAllKeys("seen_paragraphs");
       };
 
       const expected = await run(() => referenceClearSeen(db, target, characterId));
