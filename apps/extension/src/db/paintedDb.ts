@@ -32,8 +32,8 @@ interface PaintedSchema extends DBSchema {
 type PaintedDb = IDBPDatabase<PaintedSchema>;
 
 let connection: Promise<PaintedDb> | null = null;
-/** Set when the database did not answer in time. It is then left alone until the worker restarts. */
-let stuck = false;
+/** How many jobs did not finish in time. Until they do, lookups do not wait for the database. */
+let overdue = 0;
 /** Changes run in order, and a lookup sees every change made before it. */
 let changes: Promise<unknown> = Promise.resolve();
 
@@ -57,30 +57,34 @@ async function keyOf(novelKey: string, text: string): Promise<string> {
   return `${novelKey}:${await sha256Hex(normalizeText(text))}`;
 }
 
-/** Runs `work`, or gives `undefined` if the database fails or does not answer. */
-async function attempt<T>(work: () => Promise<T>): Promise<T | undefined> {
-  if (stuck) return undefined;
+/** What `job` gives, or `undefined` if the database fails or does not answer in time. */
+function inTime<T>(job: Promise<T>): Promise<T | undefined> {
+  let late = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const giveUp = new Promise<undefined>((resolve) => {
     timer = setTimeout(() => {
-      stuck = true;
+      late = true;
+      overdue += 1;
       resolve(undefined);
     }, GIVE_UP_MS);
   });
-  try {
-    return await Promise.race([work(), giveUp]);
-  } catch (error) {
-    console.warn("Remembered portraits are unavailable", error);
-    return undefined;
-  } finally {
-    clearTimeout(timer);
-  }
+  const answer = job
+    .catch((error: unknown) => {
+      console.warn("Remembered portraits are unavailable", error);
+      return undefined;
+    })
+    .finally(() => {
+      clearTimeout(timer);
+      if (late) overdue -= 1;
+    });
+  return Promise.race([answer, giveUp]);
 }
 
+/** Every change is made in the end, however slow the database is. Only the caller stops waiting. */
 function change(work: () => Promise<void>): Promise<void> {
-  const next = changes.then(() => attempt(work));
-  changes = next;
-  return next;
+  const job = changes.then(work);
+  changes = job.catch(() => undefined);
+  return inTime(job);
 }
 
 /** Keeps a finished portrait that is not bookmarked. Drops the oldest ones over the limit. */
@@ -121,13 +125,14 @@ export async function recallPainted(
   novelKey: string,
   text: string,
 ): Promise<PipelineState | undefined> {
-  return attempt(async () => {
+  const lookUp = async () => {
     await changes;
     const record = await (await db()).get("runs", await keyOf(novelKey, text));
     if (record?.version !== RECIPE_VERSION || !record.run.result) return undefined;
     const imageDataUrl = await blobToDataUrl(record.image);
     return { ...record.run, result: { ...record.run.result, imageDataUrl } };
-  });
+  };
+  return overdue > 0 ? undefined : inTime(lookUp());
 }
 
 /** Forgets the portrait of a passage, because the passage is bookmarked now. */
