@@ -41,10 +41,6 @@ export interface SeenParagraphRecord {
 
 /* ---------- Worker API ---------- */
 
-export interface GateRequest {
-  text: string;
-}
-
 export type GateAction = "new_character" | "trait_update" | "ignore";
 
 export interface GateAnswers {
@@ -70,11 +66,6 @@ export interface GateResponse {
 }
 
 export type EmbedPrefixMode = "similarity" | "document" | "query";
-
-export interface EmbedRequest {
-  text: string;
-  prefixMode?: EmbedPrefixMode | undefined;
-}
 
 export interface EmbedResponse {
   embedding: number[];
@@ -299,7 +290,6 @@ export type ContentMessage =
 export type PanelMessage =
   | { type: "RUN_TEXT"; input: PipelineInput }
   | { type: "VISUALIZE_ANYWAY"; runId: string }
-  | { type: "SIMULATE_AUTOSCAN"; runId: string }
   | { type: "FORCE_NEW"; runId: string }
   | {
       type: "REGENERATE";
@@ -314,9 +304,7 @@ export type PanelMessage =
   | { type: "TOGGLE_AUTOSCAN"; tabId: number; enabled: boolean }
   | { type: "SET_REFERENCE"; characterId: string | null }
   | { type: "CONSUME_FOCUS" }
-  | { type: "DELETE_CHARACTER"; characterId: string }
-  | { type: "CLEAR_SEEN"; novelKey: string }
-  | { type: "CODEX_CHANGED" };
+  | { type: "DELETE_CHARACTER"; characterId: string };
 
 export type BackgroundToContentMessage =
   | { type: "SET_AUTOSCAN"; enabled: boolean }

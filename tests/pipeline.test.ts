@@ -68,7 +68,6 @@ const answers = (noul = 0.96): GateAnswers => ({
 let novel = 0;
 let input: PipelineInput;
 const api = {
-  health: vi.fn(),
   quota: vi.fn(),
   gate: vi.fn(),
   embed: vi.fn(),

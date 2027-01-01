@@ -11,7 +11,7 @@ import {
   renderRequestSchema,
 } from "./schemas";
 import { embedText, extractCharacter, prismGate } from "./sarvam";
-import { ApiError, errorResponse, jsonResponse, requestId, safeEqual } from "./utils";
+import { ApiError, errorResponse, jsonResponse, safeEqual } from "./utils";
 
 const MAX_JSON_BYTES = 64 * 1024;
 const MAX_FORM_BYTES = MAX_INPUT_IMAGE_BYTES + 64 * 1024;
@@ -175,7 +175,7 @@ async function route(
 
 export default {
   async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    const id = requestId();
+    const id = crypto.randomUUID();
     const origin = allowedOrigin(request, env);
     if (request.method === "OPTIONS") {
       return withCors(new Response(null, { status: 204 }), origin, id);

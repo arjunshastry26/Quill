@@ -53,8 +53,6 @@ export interface PipelineDeps {
 export interface RunOptions {
   /** Skips the local filter, seen cache, Prism gate and duplicate check. */
   bypassChecks?: boolean;
-  /** Checks the passage even if it was handled before. */
-  ignoreSeen?: boolean;
   /** Ignores matching characters and requires a new one. */
   forceNew?: boolean;
   /** A character whose portrait must be used as the edit reference. */
@@ -277,9 +275,7 @@ async function checkPassage(run: Run, options: RunOptions): Promise<void> {
   if (verdict.skip) {
     throw new SkipRun({ kind: "filter", message: verdict.reason, canOverride: true });
   }
-  const seen = options.ignoreSeen
-    ? undefined
-    : await getSeen(seenKey(input.novelKey, await sha256Hex(input.text)));
+  const seen = await getSeen(seenKey(input.novelKey, await sha256Hex(input.text)));
   if (seen) {
     throw new SkipRun({
       kind: "seen",

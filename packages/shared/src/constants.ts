@@ -23,10 +23,10 @@ export const MAX_INPUT_IMAGE_BYTES = 4 * 1024 * 1024;
 export const MAX_COMPLETION_TOKENS = 600;
 export const DEFAULT_IMAGE_SIZE = 1024;
 /**
- * Longest side of the reference portrait sent to `/render`. Cloudflare's launch note for this
- * model asks for inputs below 512x512; lower this if edits are rejected or ignore the reference.
+ * Longest side of the reference portrait sent to `/render`. Cloudflare requires all input
+ * images for flux-2-klein-4b to be smaller than 512x512.
  */
-export const EDIT_REFERENCE_MAX_SIDE = 1024;
+export const EDIT_REFERENCE_MAX_SIDE = 511;
 export const MIN_IMAGE_SIZE = 256;
 export const MAX_IMAGE_SIZE = 1920;
 
@@ -45,11 +45,10 @@ export const DEFAULT_PORTRAITS_PER_DAY = 75;
 
 /* ---------- Pricing ---------- */
 
-export const DAILY_FREE_NEURONS = 10_000;
 /** 1 MP output; four 512x512 tiles. */
 export const NEURONS_PER_OUTPUT_TILE = 26.05;
-/** Cost of one 1 MP reference image. */
-export const NEURONS_PER_INPUT_IMAGE = 21.48;
+/** Cost of one 512x512 reference tile (edits stay below 512x512 per flux-2-klein-4b limits). */
+export const NEURONS_PER_INPUT_IMAGE = 5.37;
 
 /** Introductory 2026 rates in INR per one million tokens, excluding GST. */
 export const SARVAM_INR_PER_MILLION = {
