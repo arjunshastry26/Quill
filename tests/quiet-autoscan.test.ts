@@ -400,17 +400,23 @@ it("waits for a page that fades out and in before reading it", async () => {
 });
 
 it("sees every stop between far apart paragraphs while a note stays on screen", async () => {
-  const note = paragraph("Note", () => column(scrollY + 10));
+  // Mostly above the window, so it never counts as read.
+  const note = paragraph("Note", () => column(scrollY - 120));
   const far = Array.from({ length: 8 }, (_, i) => paragraph(`P${i}`, () => column((i + 1) * 3_000)));
   page.units = [note, ...far];
   scanner.start();
   await wait(2_400);
-  for (let stop = 1; stop <= 8; stop += 1) {
-    scrollY = stop * 3_000 - 300;
+  const goTo = async (top: number, ticks: number) => {
+    scrollY = top;
     happens("scroll");
-    await wait(4 * TICK);
+    await wait(ticks * TICK);
+  };
+  for (let stop = 1; stop <= 8; stop += 1) {
+    // First an empty stretch, where only the note is near.
+    await goTo(stop * 3_000 - 1_800, 1 + (stop % 4));
+    await goTo(stop * 3_000 - 300, 4);
   }
-  expect(names()).toEqual(["Note", ...far.map((_, i) => `P${i}`)]);
+  expect(names()).toEqual(far.map((_, i) => `P${i}`));
 });
 
 it("sees text that a picture pushed down inside an element that keeps its size", async () => {
