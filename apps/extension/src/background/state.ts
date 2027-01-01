@@ -252,6 +252,13 @@ export function dropUnsaved(runId: string): void {
   patchState({ history: snapshot.history.filter((entry) => entry.runId !== runId) });
 }
 
+/** Removes every unsaved portrait, except one that is being painted right now. */
+export function clearUnsaved(): void {
+  const { current } = snapshot;
+  const keep = !isUnsaved(current) || current.status === "running";
+  patchState({ current: keep ? current : null, history: [] });
+}
+
 export function setAutoScan(tabId: number, stats: AutoScanStats | null): void {
   const autoScan = { ...snapshot.autoScan };
   if (stats) autoScan[tabId] = stats;

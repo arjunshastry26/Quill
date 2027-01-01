@@ -533,6 +533,44 @@ describe("the store of remembered portraits", () => {
     expect(await painted.recallPainted(novelKey, "Passage 29")).toBeDefined();
   });
 
+  it("is emptied on request, with the unsaved portraits in the panel, but not the bookmarks", async () => {
+    await highlight(CLARA);
+    await bookmark();
+    await highlight(ETHAN);
+    await highlight("Marcus waited there, black hair tied back over a long grey travelling coat.");
+    expect(state.getSnapshot().history).toHaveLength(1);
+    await panel({ type: "CLEAR_UNSAVED" });
+    expect(state.getSnapshot()).toMatchObject({ current: null, history: [] });
+    await state.flushState();
+    expect(Object.keys(session).filter((key) => key.startsWith(shared.PORTRAIT_PREFIX))).toEqual([]);
+    expect(await painted.recallPainted("novel.test/tale", ETHAN)).toBeUndefined();
+    expect(await characters.getAllCharacters()).toHaveLength(1);
+    expect(await paidFor(() => highlight(ETHAN))).toEqual(HIGHLIGHT);
+  });
+
+  it("keeps a bookmark that was pressed just before, and a portrait that is being painted", async () => {
+    await highlight(ETHAN);
+    const saving = bookmark();
+    await new Promise((resolve) => setTimeout(resolve));
+    await panel({ type: "CLEAR_UNSAVED" });
+    await saving;
+    expect(await characters.getAllCharacters()).toHaveLength(1);
+
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      await held;
+      return fakeFetch(url, init);
+    });
+    const reading = highlight(CLARA);
+    await vi.waitFor(() => expect(current()?.input.text).toBe(CLARA));
+    await panel({ type: "CLEAR_UNSAVED" });
+    release();
+    await reading;
+    expect(current().status).toBe("done");
+    expect(await paidFor(() => highlight(CLARA))).toEqual(NOTHING);
+  });
+
   it("does not keep what was read in a private window", async () => {
     tabs[1]!.incognito = true;
     await highlight(ETHAN);
@@ -565,6 +603,12 @@ describe("the store of remembered portraits", () => {
     await restartBrowser();
     await switchOn();
     expect(await paidFor(() => scan(CLARA))).toEqual(SCAN);
+  });
+
+  it("says so when it cannot be emptied", async () => {
+    breakStore(silent);
+    await startWorker();
+    await expect(panel({ type: "CLEAR_UNSAVED" })).rejects.toThrow("could not be cleared");
   });
 
   it("shows that work has started before it answers", async () => {
