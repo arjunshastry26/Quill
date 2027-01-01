@@ -402,6 +402,42 @@ describe("switching Auto-Scan on again", () => {
     expect((await scan(HE, 1, "Marcus walked in.")).mark?.name).toBe("Marcus");
   });
 
+  it.each([
+    ["/tale/chapter-1", "/tale/chapter-2"],
+    ["/#/tale/chapter-1", "/#/tale/chapter-2"],
+    ["/tale#chapter-1", "/tale#chapter-2"],
+  ])("tells the same words in %s and %s apart, with and without a restart", async (one, two) => {
+    for (const between of [async () => undefined, restartBrowser]) {
+      vi.stubGlobal("indexedDB", new IDBFactory());
+      await restartBrowser();
+      tabs[1]!.url = `https://reader.test${one}`;
+      await switchOn();
+      expect((await scan(HE, 1, "Ethan walked in.")).mark?.name).toBe("Ethan");
+      await between();
+      tabs[1]!.url = `https://reader.test${two}`;
+      await switchOn();
+      expect((await scan(HE, 1, "Marcus walked in.")).mark?.name).toBe("Marcus");
+      // Both are known now, as long as the browser stays open.
+      if (between === restartBrowser) continue;
+      expect(await paidFor(() => scan(HE, 1, "Marcus walked in."))).toEqual(NOTHING);
+      tabs[1]!.url = `https://reader.test${one}`;
+      expect((await scan(HE, 1, "Ethan walked in.")).mark?.name).toBe("Ethan");
+    }
+  });
+
+  it("is free at another address when the text around the passage is the same", async () => {
+    await switchOn();
+    await scan(ETHAN, 1, "Rain fell.");
+    for (const url of [`${PAGE}#p4`, `${PAGE}?from=mail`]) {
+      for (const between of [async () => undefined, restartBrowser]) {
+        await between();
+        tabs[1]!.url = url;
+        await switchOn();
+        expect(await paidFor(() => scan(ETHAN, 1, "Rain fell."))).toEqual(NOTHING);
+      }
+    }
+  });
+
   it("bookmarks what it finds once that setting is on, without adding anyone twice", async () => {
     const change = "Ethan came back with his hair cut short, in a patched green tunic.";
     await switchOn();
@@ -472,6 +508,40 @@ describe("switching Auto-Scan on again", () => {
     expect(await paidFor(() => scan(change))).toEqual(SCAN);
     expect(current().result?.mode).toBe("new");
   });
+
+  describe.each(["scanned again", "scanned after a restart", "opened from its mark"])(
+    "an older portrait that is %s",
+    (way) => {
+      it("keeps the character's new name and traits when it is bookmarked", async () => {
+        await highlight(ETHAN);
+        await bookmark();
+        const change = "Ethan came back with his hair cut short, in a patched green tunic.";
+        const { mark } = await scan(change);
+        const painted = current().result!;
+        await highlight("Ethan had silver hair and wore a long red coat with brass buttons.");
+        const { runId, result } = current();
+        const traits = { ...result!.traits, eyes: "blue", outfit: "red coat" };
+        await panel({ type: "SAVE_RESULT", runId, name: "Ethan Vale", traits });
+
+        if (way === "scanned after a restart") await restartBrowser();
+        if (way === "opened from its mark") {
+          const open = { type: "OPEN_CHARACTER", characterId: mark!.characterId } as const;
+          await post(open, { tab: tabs[1] });
+        } else {
+          await switchOn();
+          expect(await paidFor(() => scan(change))).toEqual(NOTHING);
+        }
+        expect(current().result).toMatchObject({ name: "Ethan Vale", matchedName: "Ethan Vale" });
+        await bookmark();
+        const saved = await characters.getAllCharacters();
+        expect(saved).toHaveLength(1);
+        // The picture shows its own outfit, and nothing about the eyes.
+        expect(painted.traits.eyes).toBe("unspecified");
+        const { outfit } = painted.traits;
+        expect(saved[0]).toMatchObject({ name: "Ethan Vale", traits: { eyes: "blue", outfit } });
+      });
+    },
+  );
 
   it("does not replace the portrait the reader is waiting for", async () => {
     await scan(ETHAN);

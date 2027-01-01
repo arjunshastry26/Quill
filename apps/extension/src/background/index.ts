@@ -34,7 +34,15 @@ import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
 import { createLaneRunner, dedupAutoSaveTarget } from "./lanes";
-import { candidateKey, initialState, rankCandidates, regenerate, runPipeline, saveResult } from "./pipeline";
+import {
+  candidateKey,
+  initialState,
+  mergeTraits,
+  rankCandidates,
+  regenerate,
+  runPipeline,
+  saveResult,
+} from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import {
   addUnsaved,
@@ -44,6 +52,7 @@ import {
   findUnsaved,
   getSnapshot,
   patchState,
+  samePlace,
   setAutoScan,
   showRun,
   stateReady,
@@ -123,7 +132,7 @@ async function recallForScan(input: PipelineInput): Promise<PipelineState | unde
   const { artStyle, matchedCharacterId } = painted.result;
   const settings = await getSettings();
   if (artStyle !== settings.artStyle) return undefined;
-  if (pageOf(painted.input.url) !== pageOf(input.url)) return undefined;
+  if (!samePlace(painted.input, input)) return undefined;
   const characters = await getCharactersByNovel(input.novelKey);
   // It will be bookmarked without asking, so it must not add someone a second time.
   if (settings.autoSave && !sameCandidates(painted, characters, settings.matchSimThreshold)) {
@@ -131,7 +140,34 @@ async function recallForScan(input: PipelineInput): Promise<PipelineState | unde
   }
   const bookmarked = characters.some(({ sourceQuote }) => sourceQuote === painted.input.text);
   const gone = matchedCharacterId && !characters.some(({ id }) => id === matchedCharacterId);
-  return bookmarked || gone ? undefined : asAskedNow(painted, input);
+  return bookmarked || gone ? undefined : withNews(painted, () => asAskedNow(painted, input));
+}
+
+/**
+ * The run with what the reader has since changed about the character it updates. Bookmarking an
+ * older portrait must not bring an old name back or lose traits it knows nothing about.
+ */
+async function withNews<T extends PipelineState | undefined>(
+  painted: PipelineState,
+  /** Called after the lookup, because the run may be saved or cleared during it. */
+  latest: () => T,
+): Promise<PipelineState | T> {
+  const id = painted.result?.matchedCharacterId;
+  const character = id ? await getCharacter(id) : undefined;
+  const run = latest();
+  const result = run?.result;
+  if (!character || !run || !result) return run;
+  const { name } = character;
+  const edited = result.name !== result.matchedName;
+  return {
+    ...run,
+    result: {
+      ...result,
+      matchedName: name,
+      name: edited ? result.name : name,
+      traits: mergeTraits(character.traits, result.traits),
+    },
+  };
 }
 
 /** The tab and page may be different ones today. A newer version on screen wins. */
@@ -221,10 +257,11 @@ async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
     await lanes.waitFor(passageKey(input));
     const startedAt = Date.now();
     // Show a portrait that is still waiting to be bookmarked instead of painting it again.
-    const painted = findUnsaved(input.novelKey, normalizeText(input.text));
+    const painted = findUnsaved(input, normalizeText(input.text));
     if (painted?.status === "done") {
-      if (!lanes.isReaderActive()) showRun(painted);
-      return painted;
+      const shown = await withNews(painted, () => findRun(painted.runId) ?? painted);
+      if (!lanes.isReaderActive()) showRun(shown);
+      return shown;
     }
     const recalled = await recallForScan(input).catch(() => undefined);
     if (recalled?.result && (await getSettings()).autoSave) {
@@ -337,7 +374,7 @@ async function handleContentMessage(
     }
     case "OPEN_CHARACTER":
       if (message.characterId.startsWith(PENDING_PREFIX)) {
-        restoreRun(message.characterId.slice(PENDING_PREFIX.length));
+        await restoreRun(message.characterId.slice(PENDING_PREFIX.length));
       } else {
         patchState({ focusCharacterId: message.characterId });
       }
@@ -347,9 +384,10 @@ async function handleContentMessage(
 
 /* ---------- Messages from the side panel ---------- */
 
-function restoreRun(runId: string): void {
+async function restoreRun(runId: string): Promise<void> {
   const entry = findRun(runId);
-  if (entry) showRun(entry);
+  const shown = entry && (await withNews(entry, () => findRun(runId)));
+  if (shown) showRun(shown);
 }
 
 function requireRun(runId: string): PipelineState {
@@ -425,7 +463,7 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await save(() => withPortrait(requireRun(message.runId)), message);
       return null;
     case "RESTORE_RUN":
-      restoreRun(message.runId);
+      await restoreRun(message.runId);
       return null;
     case "TOGGLE_AUTOSCAN":
       await toggleAutoScan(message.tabId, message.enabled);
