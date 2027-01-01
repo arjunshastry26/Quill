@@ -1,10 +1,11 @@
 import { DEFAULT_PORTRAITS_PER_DAY, DEFAULT_PORTRAITS_PER_USER } from "@charviz/shared";
 import type { PortraitQuota } from "@charviz/shared";
 import type { WorkerEnv } from "./env";
-import { ApiError } from "./utils";
+import { ApiError, withTimeout } from "./utils";
 
 const RECORD_KEY = "today";
 const DAY_MS = 86_400_000;
+const QUOTA_TIMEOUT_MS = 5_000;
 const CLIENT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 /** Everyone's portraits for one UTC day. Yesterday's record is dropped on the next change. */
@@ -92,13 +93,16 @@ function clientOf(request: Request): string {
   return CLIENT_ID.test(id) ? id : "unknown";
 }
 
-async function send(env: WorkerEnv, command: QuotaCommand): Promise<QuotaReply> {
+function send(env: WorkerEnv, command: QuotaCommand): Promise<QuotaReply> {
   const counter = env.QUOTA.get(env.QUOTA.idFromName("portraits"));
-  const response = await counter.fetch("https://quota/", {
-    method: "POST",
-    body: JSON.stringify(command),
+  return withTimeout("Quota counter", QUOTA_TIMEOUT_MS, async (signal) => {
+    const response = await counter.fetch("https://quota/", {
+      method: "POST",
+      body: JSON.stringify(command),
+      signal,
+    });
+    return (await response.json()) as QuotaReply;
   });
-  return (await response.json()) as QuotaReply;
 }
 
 function limitError(quota: PortraitQuota): ApiError {

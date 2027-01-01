@@ -505,4 +505,45 @@ describe("daily portraits", () => {
     const env = { ...baseEnv, QUOTA: quotaNamespace() };
     expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 10, left: 10 });
   });
+  it("times out after 5 seconds when the quota object hangs without calling upstream", async () => {
+    vi.useFakeTimers();
+    const hangingQuota: WorkerEnv["QUOTA"] = {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: () => new Promise<Response>(() => undefined),
+      }),
+    };
+    const env: WorkerEnv = { ...baseEnv, QUOTA: hangingQuota };
+
+    const quotaReq = worker.fetch(new Request(urlFor("/quota", ANA)), env);
+    const embedReq = post(`/embed?client=${ANA}`, { text: "Ethan" }, env);
+    const renderReq = postForm({ prompt: "A portrait" }, env, ANA);
+
+    let settled = false;
+    const all = Promise.all([quotaReq, embedReq, renderReq]).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(100);
+    const responses = await all;
+    for (const response of responses) {
+      expect(response.status).toBe(504);
+      expect(await errorOf(response)).toMatchObject({
+        code: "UPSTREAM_TIMEOUT",
+        retryable: true,
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(aiRun).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("clears the quota timeout timer when calls succeed", async () => {
+    vi.useFakeTimers();
+    const env = limited("2", "10");
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 2, left: 2 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });
