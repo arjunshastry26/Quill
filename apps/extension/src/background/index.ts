@@ -18,6 +18,8 @@ import type {
 import {
   deleteCharacter,
   getCharacter,
+  getCharacterSources,
+  getCharactersStamp,
   getCharactersByNovel,
   trimSeen,
 } from "../db/charvizDb";
@@ -31,15 +33,18 @@ import { createApiClient } from "../lib/apiClient";
 import { getClientId } from "../lib/clientId";
 import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
+import { checkPages, listedOn } from "../db/pages";
 import { getSettings } from "../lib/settings";
 import { createLaneRunner, dedupAutoSaveTarget } from "./lanes";
 import { candidateKey, initialState, rankCandidates, regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import {
   addUnsaved,
+  checkScanOff,
   dropUnsaved,
   findRun,
   findUnsaved,
+  flushState,
   getSnapshot,
   patchState,
   setAutoScan,
@@ -296,19 +301,32 @@ async function toInput(
   };
 }
 
+async function marksOn(url: string): Promise<ParagraphMark[]> {
+  const novelKey = resolveNovelKey(url, (await getSettings()).novelOverrides);
+  const ids = await listedOn(url);
+  // Sorted as in the database, because the last of two marks on one paragraph wins.
+  const characters = ids
+    ? (await Promise.all(ids.sort().map(getCharacter))).filter((found) => found !== undefined)
+    : await getCharactersByNovel(novelKey);
+  const page = url.split("#")[0];
+  return characters
+    .filter((found) => found.novelKey === novelKey && found.sourceUrl.split("#")[0] === page)
+    .map(({ id, name, sourceQuote }) => ({ text: sourceQuote, characterId: id, name }));
+}
+
+/** Drops the counters of closed tabs. Listening for that would start the background on every close. */
+async function dropClosedTabs(): Promise<void> {
+  const counted = Object.keys(getSnapshot().autoScan).map(Number);
+  if (counted.length === 0) return;
+  const open = new Set((await chrome.tabs.query({})).map(({ id }) => id));
+  for (const tabId of counted) if (!open.has(tabId)) setAutoScan(tabId, null);
+}
+
 async function contentReady(tab: chrome.tabs.Tab, tabId: number): Promise<ContentReadyReply> {
   const stats = getSnapshot().autoScan[tabId];
   if (stats) setAutoScan(tabId, { ...stats, queued: 0 });
-  const url = tab.url ?? "";
-  const { novelOverrides } = await getSettings();
-  const characters = await getCharactersByNovel(resolveNovelKey(url, novelOverrides));
-  const page = url.split("#")[0];
-  return {
-    autoScan: stats?.enabled ?? false,
-    marks: characters
-      .filter((character) => character.sourceUrl.split("#")[0] === page)
-      .map(({ id, name, sourceQuote }) => ({ text: sourceQuote, characterId: id, name })),
-  };
+  void dropClosedTabs().catch(console.error);
+  return { autoScan: stats?.enabled ?? false, marks: await marksOn(tab.url ?? "") };
 }
 
 async function handleContentMessage(
@@ -375,6 +393,8 @@ async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
     setAutoScan(tabId, null);
   }
   try {
+    // A page that loads from now on must find that scanning is on.
+    await flushState();
     await sendToTab(tabId, message);
   } catch {
     if (!enabled) return;
@@ -537,8 +557,20 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  void stateReady.then(() => {
-    if (getSnapshot().autoScan[tabId]) setAutoScan(tabId, null);
-  });
-});
+// Starts the background once per browser start, for the checks below.
+chrome.runtime.onStartup.addListener(() => undefined);
+
+void stateReady.then(checkScanOff);
+
+void checkPages(getCharactersStamp, getCharacterSources)
+  .then(async (wrong) => {
+    if (!wrong) return;
+    // Pages that were already open may have been told that they have no marks.
+    for (const { id, url } of await chrome.tabs.query({})) {
+      if (id === undefined || !url) continue;
+      for (const mark of await marksOn(url)) {
+        sendToTab(id, { type: "MARK_PARAGRAPH", mark }).catch(() => undefined);
+      }
+    }
+  })
+  .catch(console.error);
