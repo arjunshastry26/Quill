@@ -1,19 +1,22 @@
 import { TRAIT_KEYS, UNSPECIFIED } from "@charviz/shared";
 import type { CharacterRecord } from "@charviz/shared";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { getAllCharacters } from "../../db/charvizDb";
 import { downloadBlob } from "../../lib/download";
 import type { ExtensionState } from "../hooks/useExtensionState";
 import { BlobImage } from "./BlobImage";
 import {
   CODEX_COLUMNS,
-  CODEX_GAP,
   computeRowWindow,
   filterIndexed,
+  followPlace,
   indexCharacters,
   keepUnchanged,
   normalizeSearch,
+  rowsToMount,
 } from "./codexWindow";
+import type { ReadingPlace } from "./codexWindow";
 
 function knownTraits(character: CharacterRecord): [string, string][] {
   return TRAIT_KEYS.map((key): [string, string] => [key, character.traits[key].trim()]).filter(
@@ -121,17 +124,30 @@ function CharacterModal(props: {
   );
 }
 
-const Card = memo(function Card(props: { character: CharacterRecord; onOpen(id: string): void }) {
+const Card = memo(function Card(props: {
+  character: CharacterRecord;
+  position: number;
+  total: number;
+  /** Height of the rows left out above this card. */
+  space: number;
+  onOpen(id: string): void;
+  onFocus(id: string): void;
+}) {
   const { character } = props;
   return (
-    <li>
+    <li
+      aria-posinset={props.position}
+      aria-setsize={props.total}
+      style={props.space ? { marginTop: props.space } : undefined}
+    >
       <button
         type="button"
         className="size-full overflow-hidden rounded-lg border border-line bg-card text-left hover:border-gold"
         onClick={() => props.onOpen(character.id)}
+        onFocus={() => props.onFocus(character.id)}
       >
         <BlobImage blob={character.imageBlob} alt="" className="aspect-square w-full object-cover" />
-        <span className="block h-[88px] space-y-0.5 p-2">
+        <span className="block h-[5.5rem] space-y-0.5 p-2">
           <span className="block truncate font-semibold">{character.name}</span>
           {character.chapter && (
             <span className="block truncate text-xs text-gold">{character.chapter}</span>
@@ -147,22 +163,39 @@ const Card = memo(function Card(props: { character: CharacterRecord; onOpen(id: 
   );
 });
 
-/** Mounts only the rows near the viewport. Every row has the same height, so padding stands in for the rest. */
+function headerBottom(): number {
+  return document.querySelector("header")?.getBoundingClientRect().bottom ?? 0;
+}
+
+/** Mounts only the rows a reader can reach. Every row has the same height, so margins stand in for the rest. */
 const CardGrid = memo(function CardGrid(props: {
   characters: CharacterRecord[];
   onOpen(id: string): void;
 }) {
   const { characters } = props;
   const list = useRef<HTMLUListElement>(null);
+  const place = useRef<ReadingPlace | null>(null);
   const [view, setView] = useState({ from: 0, to: 6, height: 0 });
+  // Kept after focus moves on: a closing dialog gives focus back to this card.
+  const [focusedId, setFocusedId] = useState<string | null>(null);
   const rows = Math.ceil(characters.length / CODEX_COLUMNS);
+  const firstId = characters[0]?.id;
+
   useLayoutEffect(() => {
+    const element = list.current;
+    const card = element?.querySelector("li");
+    if (!element || !card) return;
     const measure = () => {
-      const element = list.current;
-      if (!element) return;
-      const height = (element.querySelector("li")?.offsetHeight ?? 272) + CODEX_GAP;
-      const top = element.getBoundingClientRect().top;
-      const { from, to } = computeRowWindow(rows, top, window.innerHeight, height);
+      const gap = parseFloat(getComputedStyle(element).rowGap) || 0;
+      const next = followPlace(place.current, {
+        listTop: element.getBoundingClientRect().top,
+        line: headerBottom(),
+        rowHeight: card.getBoundingClientRect().height + gap,
+        scrollY: window.scrollY,
+      });
+      place.current = next.place;
+      const height = next.place.rowHeight;
+      const { from, to } = computeRowWindow(rows, next.listTop, window.innerHeight, height);
       setView((old) =>
         old.from === from && old.to === to && old.height === height ? old : { from, to, height },
       );
@@ -170,23 +203,49 @@ const CardGrid = memo(function CardGrid(props: {
     measure();
     window.addEventListener("scroll", measure, { passive: true });
     window.addEventListener("resize", measure);
+    // A new text size changes the cards without a resize event. Draw at once, so nothing jumps.
+    const resized = new ResizeObserver(() => flushSync(measure));
+    resized.observe(card);
     return () => {
       window.removeEventListener("scroll", measure);
       window.removeEventListener("resize", measure);
+      resized.disconnect();
     };
-  }, [rows]);
+  }, [rows, firstId]);
+
+  // Once the rows are drawn with their new height, scroll back to the reader's place.
+  useLayoutEffect(() => {
+    const element = list.current;
+    const { current } = place;
+    if (!element || !current || current.scrollY !== null) return;
+    if (current.rowHeight !== view.height) return; // Changed again meanwhile: another draw follows.
+    if (current.rowsPast > 0) {
+      const wanted = headerBottom() - current.rowsPast * view.height;
+      window.scrollBy(0, element.getBoundingClientRect().top - wanted);
+    }
+    place.current = { ...current, scrollY: window.scrollY };
+  }, [view]);
+
+  const focusedIndex = focusedId ? characters.findIndex(({ id }) => id === focusedId) : -1;
+  const focusedRow = focusedIndex < 0 ? null : Math.floor(focusedIndex / CODEX_COLUMNS);
+  const mounted = rowsToMount(rows, view, focusedRow);
   return (
-    <ul
-      ref={list}
-      className="grid grid-cols-2 gap-3"
-      style={{
-        paddingTop: view.from * view.height,
-        paddingBottom: Math.max(0, rows - view.to) * view.height,
-      }}
-    >
-      {characters.slice(view.from * CODEX_COLUMNS, view.to * CODEX_COLUMNS).map((character) => (
-        <Card key={character.id} character={character} onOpen={props.onOpen} />
-      ))}
+    <ul ref={list} className="grid grid-cols-2 gap-3">
+      {mounted.flatMap((row, index) => {
+        const space = (row - (mounted[index - 1] ?? -1) - 1) * view.height;
+        const first = row * CODEX_COLUMNS;
+        return characters.slice(first, first + CODEX_COLUMNS).map((character, column) => (
+          <Card
+            key={character.id}
+            character={character}
+            position={first + column + 1}
+            total={characters.length}
+            space={space}
+            onOpen={props.onOpen}
+            onFocus={setFocusedId}
+          />
+        ));
+      })}
     </ul>
   );
 });
