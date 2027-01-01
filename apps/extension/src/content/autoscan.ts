@@ -1,6 +1,6 @@
 import type { ParagraphMark, ScanReply } from "@charviz/shared";
 import { shouldSkipParagraph } from "../lib/filter";
-import { findUnits, guessChapter, isOnScreen, unitContext } from "./extractor";
+import { guessChapter, isOnScreen, keepPlaces, Lookout, readPage, unitContext } from "./extractor";
 import type { TextUnit } from "./extractor";
 import { send } from "./messaging";
 
@@ -9,6 +9,11 @@ const VISIBLE_RATIO = 0.6;
 const TICK_MS = 400;
 /** Text inside frames and shadow roots changes without notice, so the page is also re-read. */
 const REREAD_MS = 5000;
+/** Re-reads a page that reports no change, for text that only a style sheet or the pointer reveals. */
+const QUIET_REREAD_MS = 30_000;
+/** What reveals text that is already on the page. Too frequent on some pages to follow one by one. */
+const REVEALING_EVENTS = ["click", "resize"];
+const REVEALING_ATTRIBUTES = ["class", "style", "hidden", "open"];
 /** Less story text than this means the chapter is probably drawn as images. */
 const MIN_READABLE_CHARS = 200;
 const READABLE_GRACE_MS = 4000;
@@ -24,8 +29,16 @@ export class AutoScanner {
   private timer = 0;
   private mutations: MutationObserver | null = null;
   private units: TextUnit[] = [];
+  private lookout: Lookout | null = null;
   private stale = true;
   private readAt = 0;
+  private styles: MutationObserver | null = null;
+  /** Whether text may have appeared that was not reported as new. */
+  private unsure = true;
+  private readonly onRestyle = () => {
+    this.unsure = true;
+    this.styles?.disconnect();
+  };
   private startedAt = 0;
   /** When each paragraph came into view. Keyed by text, as sites often rebuild their elements. */
   private readonly visibleSince = new Map<string, number>();
@@ -53,7 +66,8 @@ export class AutoScanner {
     this.mutations = new MutationObserver(() => {
       this.stale = true;
     });
-    this.mutations.observe(document.body, { childList: true, subtree: true, characterData: true });
+    this.styles = new MutationObserver(this.onRestyle);
+    for (const type of REVEALING_EVENTS) window.addEventListener(type, this.onRestyle, true);
     this.timer = window.setInterval(() => this.tick(), TICK_MS);
     this.report();
     this.tick();
@@ -66,8 +80,12 @@ export class AutoScanner {
     this.timer = 0;
     this.mutations?.disconnect();
     this.mutations = null;
+    this.styles?.disconnect();
+    this.styles = null;
+    for (const type of REVEALING_EVENTS) window.removeEventListener(type, this.onRestyle, true);
     this.visibleSince.clear();
     this.units = [];
+    this.lookout = null;
     this.queue = [];
   }
 
@@ -80,16 +98,14 @@ export class AutoScanner {
     const sinceRead = now - this.readAt;
     // Some readers keep replacing their elements, which leaves the last reading pointing at nothing.
     const detached = this.units.some((unit) => !unit.pieces[0]?.node.isConnected);
-    const due = sinceRead >= REREAD_MS || (this.stale && sinceRead >= TICK_MS * 2);
-    if (due || detached || this.units.length === 0) {
-      this.units = findUnits();
-      this.stale = false;
-      this.readAt = now;
-      this.checkReadable(now);
-    }
+    const due =
+      sinceRead >= (this.unsure ? REREAD_MS : QUIET_REREAD_MS) ||
+      (this.stale && sinceRead >= TICK_MS * 2);
+    if (due || detached || this.units.length === 0) this.read(now);
+    this.lookout?.begin(now);
     this.units.forEach((unit, index) => {
       if (this.handled.has(unit.text)) return;
-      if (!isOnScreen(unit, VISIBLE_RATIO)) {
+      if (!this.lookout?.mayShow(unit) || !isOnScreen(unit, VISIBLE_RATIO)) {
         this.visibleSince.delete(unit.text);
         return;
       }
@@ -99,11 +115,35 @@ export class AutoScanner {
     });
   }
 
-  private checkReadable(now: number): void {
-    const length = this.units
-      .filter((unit) => !shouldSkipParagraph(unit.text).skip)
-      .reduce((sum, unit) => sum + unit.text.length, 0);
-    const readable = length >= MIN_READABLE_CHARS || now - this.startedAt < READABLE_GRACE_MS;
+  private read(now: number): void {
+    const { units, hasHiddenParts } = readPage();
+    // A change of style can move text in ways its element does not show.
+    if (!this.unsure && now - this.readAt < QUIET_REREAD_MS) keepPlaces(this.units, units);
+    this.units = units;
+    this.lookout = new Lookout();
+    this.stale = false;
+    this.readAt = now;
+    // Observed again each time, as some sites replace the whole body to turn a page.
+    this.mutations?.observe(document.body, { childList: true, subtree: true, characterData: true });
+    this.styles?.observe(document.documentElement, {
+      attributeFilter: REVEALING_ATTRIBUTES,
+      subtree: true,
+    });
+    const enough = this.hasEnoughText();
+    this.unsure = hasHiddenParts || !enough;
+    this.checkReadable(enough, now);
+  }
+
+  private hasEnoughText(): boolean {
+    let length = 0;
+    return this.units.some((unit) => {
+      if (!shouldSkipParagraph(unit.text).skip) length += unit.text.length;
+      return length >= MIN_READABLE_CHARS;
+    });
+  }
+
+  private checkReadable(enough: boolean, now: number): void {
+    const readable = enough || now - this.startedAt < READABLE_GRACE_MS;
     if (readable === this.readable) return;
     this.readable = readable;
     this.report();
