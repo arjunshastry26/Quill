@@ -30,6 +30,7 @@ let session: Record<string, unknown>;
 let calls: Record<Route, number>;
 let offline: boolean;
 let listener: Listener;
+let installed: (details: { reason: string }) => void;
 let state: typeof import("../apps/extension/src/background/state");
 let painted: typeof import("../apps/extension/src/db/paintedDb");
 let characters: typeof import("../apps/extension/src/db/charvizDb");
@@ -130,13 +131,13 @@ async function startWorker(): Promise<void> {
       id: "quill",
       getURL: (path: string) => `chrome-extension://quill/${path}`,
       getPlatformInfo: async () => ({}),
-      onInstalled: event,
+      onInstalled: { addListener: (added: typeof installed) => void (installed = added) },
       onStartup: event,
       onConnect: event,
       onMessage: { addListener: (added: Listener) => void (listener = added) },
     },
-    contextMenus: { onClicked: event },
-    sidePanel: { open: async () => undefined },
+    contextMenus: { onClicked: event, removeAll: () => undefined },
+    sidePanel: { open: async () => undefined, setPanelBehavior: async () => undefined },
     tabs: {
       query: async () => Object.values(tabs),
       get: async (id: number) => tabs[id],
@@ -416,6 +417,8 @@ describe("switching Auto-Scan on again", () => {
       expect((await scan(HE, 1, "Ethan walked in.")).mark?.name).toBe("Ethan");
       await between();
       tabs[1]!.url = `https://reader.test${two}`;
+      // Nobody switches it on again within the same millisecond.
+      await new Promise((resolve) => setTimeout(resolve, 5));
       await switchOn();
       expect((await scan(HE, 1, "Marcus walked in.")).mark?.name).toBe("Marcus");
       // Both are known now, as long as the browser stays open.
@@ -702,6 +705,104 @@ describe("the store of remembered portraits", () => {
     await painted.rememberPainted(run);
     put.mockRestore();
     expect(await painted.recallPainted("novel.test/tale", ETHAN)).toBeUndefined();
+  });
+});
+
+describe("the name of a novel", () => {
+  const OTHER = "https://other.test/story/chapter-1";
+  const rename = (name: string, url = PAGE) => panel({ type: "RENAME_NOVEL", url, name });
+  const inNovel = async (novel: string) =>
+    (await characters.getCharactersByNovel(novel)).map(({ name }) => name).sort();
+  const save = async (text: string, tabId = 1) => {
+    await highlight(text, tabId);
+    await bookmark();
+  };
+  const update = async () => {
+    installed({ reason: "update" });
+    await panel({ type: "CLEAR_UNSAVED" });
+    await settled();
+  };
+
+  it("takes the characters along, and back again", async () => {
+    await save(ETHAN);
+    await rename("My Novel");
+    expect(await inNovel("My Novel")).toEqual(["Ethan"]);
+    expect(await inNovel("novel.test/tale")).toEqual([]);
+    await highlight("Ethan came back with his hair cut short, in a patched green tunic.");
+    expect(current().result?.mode).toBe("update");
+    await rename("");
+    expect(await inNovel("novel.test/tale")).toEqual(["Ethan"]);
+  });
+
+  it("joins a novel that already has the name, and can be undone", async () => {
+    tabs[2]!.url = OTHER;
+    await save(ETHAN);
+    await save(CLARA, 2);
+    await rename("other.test/story");
+    expect(await inNovel("other.test/story")).toEqual(["Clara", "Ethan"]);
+    await rename("My Novel");
+    expect(await inNovel("other.test/story")).toEqual(["Clara"]);
+    expect(await inNovel("My Novel")).toEqual(["Ethan"]);
+  });
+
+  it("does not pay again for what was painted or checked before", async () => {
+    await save(CLARA);
+    await switchOn();
+    await scan(PLAIN);
+    await highlight(ETHAN);
+    await rename("My Novel");
+    expect(await paidFor(() => highlight(ETHAN))).toEqual(NOTHING);
+    expect(await paidFor(() => scan(PLAIN))).toEqual(NOTHING);
+    await restartBrowser();
+    expect(await paidFor(() => highlight(ETHAN))).toEqual(NOTHING);
+  });
+
+  it("bookmarks a portrait from before the rename under the new name", async () => {
+    await highlight(ETHAN);
+    await rename("My Novel");
+    await bookmark();
+    expect(await inNovel("My Novel")).toEqual(["Ethan"]);
+  });
+
+  it("also counts for a portrait that was still being painted", async () => {
+    setSettings({ autoSave: true });
+    let release = () => {};
+    const held = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url.includes("/render")) await held;
+      return fakeFetch(url, init);
+    });
+    const painting = highlight(ETHAN);
+    await vi.waitFor(() => expect(current()?.steps.render).toBe("running"));
+    await rename("My Novel");
+    release();
+    await painting;
+    expect(await inNovel("My Novel")).toEqual(["Ethan"]);
+    expect(await inNovel("novel.test/tale")).toEqual([]);
+  });
+
+  it("finds characters that an earlier version kept under each chapter", async () => {
+    await save(ETHAN);
+    await save(CLARA);
+    await save("Marcus had grey hair and a red cloak over his broad and crooked shoulders.");
+    const byName = new Map((await characters.getAllCharacters()).map((entry) => [entry.name, entry]));
+    const store = (name: string, novelKey: string, sourceUrl: string) =>
+      characters.putCharacter({ ...byName.get(name)!, novelKey, sourceUrl });
+    await store("Ethan", "site.test/saga-chapter-4", "https://site.test/saga-chapter-4");
+    await store("Clara", "My Blog", "https://blog.test/2024/05/novel-a-chapter-4");
+    // Left behind by a rename.
+    await store("Marcus", "novel.test/tale", PAGE);
+    setSettings({ novelOverrides: { "blog.test/2024/05": "My Blog", "novel.test/tale": "Tale" } });
+
+    for (let i = 0; i < 2; i += 1) {
+      await update();
+      expect(await inNovel("site.test/saga")).toEqual(["Ethan"]);
+      expect(await inNovel("My Blog")).toEqual(["Clara"]);
+      expect(await inNovel("Tale")).toEqual(["Marcus"]);
+    }
+    expect(local.charviz_settings).toMatchObject({
+      novelOverrides: { "blog.test/novel-a": "My Blog" },
+    });
   });
 });
 

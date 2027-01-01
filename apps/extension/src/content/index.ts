@@ -62,9 +62,24 @@ function start(): void {
     }
   };
 
-  const onUnload = () => scanner.stop();
+  const greet = async () => {
+    if (!(await backgroundNeeded(location.href))) return;
+    const reply = await send<ContentReadyReply>({ type: "CONTENT_READY" });
+    if (!reply) return;
+    applyMarks(reply.marks);
+    if (reply.autoScan) scanner.start();
+  };
+
+  // Not "beforeunload", which also fires for a download link, where the reader stays on the page.
+  const onLeave = () => scanner.stop();
+  // Back and Forward can bring a page back as it was left, without running this script again.
+  const onReturn = (event: PageTransitionEvent) => {
+    if (event.persisted) void greet();
+  };
+
   document.addEventListener("click", onClick);
-  window.addEventListener("beforeunload", onUnload);
+  window.addEventListener("pagehide", onLeave);
+  window.addEventListener("pageshow", onReturn);
   chrome.runtime.onMessage.addListener(onMessage);
 
   globalThis.charvizInstance = {
@@ -73,16 +88,12 @@ function start(): void {
       scanner.stop();
       removePill();
       document.removeEventListener("click", onClick);
-      window.removeEventListener("beforeunload", onUnload);
+      window.removeEventListener("pagehide", onLeave);
+      window.removeEventListener("pageshow", onReturn);
     },
   };
 
-  void backgroundNeeded(location.href).then(async (needed) => {
-    const reply = needed ? await send<ContentReadyReply>({ type: "CONTENT_READY" }) : null;
-    if (!reply) return;
-    applyMarks(reply.marks);
-    if (reply.autoScan) scanner.start();
-  });
+  void greet();
 }
 
 if (!globalThis.charvizInstance?.alive()) {

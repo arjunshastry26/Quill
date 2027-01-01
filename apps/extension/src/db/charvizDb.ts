@@ -119,6 +119,44 @@ export async function putCharacter(character: CharacterRecord): Promise<void> {
   await changeListed({ id, from, to: sourceUrl }, write, getCharactersStamp);
 }
 
+/** The novel that something found at `url` belongs to, given the one it is stored under. */
+export type NovelOf = (novelKey: string, url: string) => string;
+
+/**
+ * Moves characters to the novel `novelOf` gives, and the cache entries of their novel with them.
+ * Their `updatedAt` and page stay, so the list of pages still fits.
+ */
+export async function moveCharacters(novelOf: NovelOf): Promise<void> {
+  const tx = (await db()).transaction(["characters", "seen_paragraphs"], "readwrite");
+  const seen = tx.objectStore("seen_paragraphs");
+  const moved = new Map<string, string>();
+  const targets = new Map<string, Set<string>>();
+  let cursor = await tx.objectStore("characters").openCursor();
+  for (; cursor; cursor = await cursor.continue()) {
+    const character = cursor.value;
+    const { id, novelKey, sourceUrl } = character;
+    const to = novelOf(novelKey, sourceUrl);
+    targets.set(novelKey, (targets.get(novelKey) ?? new Set()).add(to));
+    if (to !== novelKey) {
+      moved.set(id, to);
+      await cursor.update({ ...character, novelKey: to });
+    }
+  }
+  for (const [from, [only, ...others]] of targets) {
+    if (only === from && others.length === 0) continue;
+    // Entries without a character can only follow if the whole novel went to one place.
+    const rest = others.length === 0 ? only : undefined;
+    for (const entry of await seen.index("by_novel").getAll(from)) {
+      const to = moved.get(entry.characterId ?? "") ?? rest;
+      if (to === undefined) continue;
+      const key = seenKey(to, entry.key.slice(seenKey(from, "").length));
+      await seen.delete(entry.key);
+      await seen.put({ ...entry, key, novelKey: to });
+    }
+  }
+  await tx.done;
+}
+
 /** Starts a novel's cache over once it holds more than `max` entries, so it cannot grow forever. */
 export async function trimSeen(novelKey: string, max: number): Promise<void> {
   const range = IDBKeyRange.bound(`${novelKey}:`, `${novelKey};`, false, true);

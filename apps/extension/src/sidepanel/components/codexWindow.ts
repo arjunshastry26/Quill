@@ -15,14 +15,17 @@ export interface SearchableCharacter {
 }
 
 /** Reuses the objects of records that did not change, so their cards and portraits stay as they are. */
-export function keepUnchanged<T extends { id: string; updatedAt: number }>(
+export function keepUnchanged<
+  T extends { id: string; updatedAt: number; novelKey?: string },
+>(
   previous: T[] | null,
   next: T[],
 ): T[] {
   const known = new Map(previous?.map((item) => [item.id, item]));
   return next.map((item) => {
     const same = known.get(item.id);
-    return same?.updatedAt === item.updatedAt ? same : item;
+    // Renaming a novel is not an update of its characters.
+    return same?.updatedAt === item.updatedAt && same.novelKey === item.novelKey ? same : item;
   });
 }
 
