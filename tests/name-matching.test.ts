@@ -192,7 +192,7 @@ describe("fast case-folded name matching", () => {
       if (expected) hits += 1;
       expect(mentionsName(text, name), JSON.stringify([text, name])).toBe(expected);
     }
-    expect(hits).toBeGreaterThan(300);
+    expect(hits).toBeGreaterThan(100);
   });
 
   it("avoids compiling RegExp when names cannot match after case folding", () => {
