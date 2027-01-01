@@ -32,7 +32,7 @@ import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
 import { createLaneRunner, dedupAutoSaveTarget } from "./lanes";
-import { candidateKey, regenerate, runPipeline, saveResult } from "./pipeline";
+import { candidateKey, initialState, rankCandidates, regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import {
   addUnsaved,
@@ -99,7 +99,7 @@ async function recallForReader(
   const { text } = painted.input;
   const characters = await getCharactersByNovel(input.novelKey);
   const embedding = Float32Array.from(result.embedding);
-  const key = candidateKey(text, embedding, characters, matchSimThreshold);
+  const key = candidateKey(rankCandidates(text, embedding, characters, matchSimThreshold));
   return key === result.candidates ? asAskedNow(painted, input) : undefined;
 }
 
@@ -159,11 +159,16 @@ async function run(
   return lanes.enqueueFor(passageKey(input), async () => {
     const startedAt = Date.now();
     const loading = createDeps(showRun);
-    // Side by side, so that a new passage does not wait for the lookup.
-    const [deps, painted] = await Promise.all([
-      loading,
-      reuse ? recallForReader(input, loading).catch(() => undefined) : undefined,
-    ]);
+    let looking = reuse;
+    const lookup = reuse
+      ? recallForReader(input, loading)
+          .catch(() => undefined)
+          .finally(() => (looking = false))
+      : undefined;
+    const deps = await loading;
+    // Opening a large library can take a moment, and the reader should see that work has started.
+    if (looking) showRun(initialState({ ...input, text: normalizeText(input.text) }));
+    const painted = await lookup;
     if (painted) showRun(painted);
     const state = painted ?? (await runPipeline(input, options, deps));
     if (options.referenceId && state.status === "done") patchState({ pinnedReference: null });

@@ -465,6 +465,8 @@ describe("the store of remembered portraits", () => {
     expect(await painted.recallPainted("novel.test/tale", ETHAN)).toBeUndefined();
   });
 
+  const silent = (): IDBOpenDBRequest =>
+    Object.assign(Object.create(IDBOpenDBRequest.prototype), { addEventListener: () => undefined });
   /** Breaks only the store of remembered portraits. */
   const breakStore = (open: () => IDBOpenDBRequest) => {
     const real = indexedDB;
@@ -476,7 +478,7 @@ describe("the store of remembered portraits", () => {
 
   it.each([
     ["cannot be opened", () => { throw new DOMException("corrupt", "UnknownError"); }],
-    ["never answers", () => new EventTarget() as IDBOpenDBRequest],
+    ["never answers", silent],
   ])("paints as usual when it %s", async (_, open) => {
     breakStore(open);
     await startWorker();
@@ -488,6 +490,16 @@ describe("the store of remembered portraits", () => {
     await restartBrowser();
     await switchOn();
     expect(await paidFor(() => scan(CLARA))).toEqual(SCAN);
+  });
+
+  it("shows that work has started before it answers", async () => {
+    breakStore(silent);
+    await startWorker();
+    const reading = highlight(ETHAN);
+    await vi.waitFor(() => expect(current()?.status).toBe("running"), { timeout: 500 });
+    expect(calls.embed).toBe(0);
+    expect(await paidFor(() => reading)).toEqual(HIGHLIGHT);
+    expect(state.getSnapshot().history).toEqual([]);
   });
 
   it("does not bring back an older portrait when the newer one did not fit", async () => {

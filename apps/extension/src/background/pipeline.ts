@@ -187,15 +187,8 @@ export function rankCandidates(
 }
 
 /** Names the saved characters a passage could match, and changes when one of them does. */
-export function candidateKey(
-  text: string,
-  embedding: Float32Array,
-  characters: CharacterRecord[],
-  matchThreshold: number,
-): string {
-  return rankCandidates(text, embedding, characters, matchThreshold)
-    .map(({ character }) => `${character.id}@${character.updatedAt}`)
-    .join(" ");
+export function candidateKey(ranked: RankedCharacter[]): string {
+  return ranked.map(({ character }) => `${character.id}@${character.updatedAt}`).join(" ");
 }
 
 function isSpecified(value: string): boolean {
@@ -372,22 +365,22 @@ async function findCandidates(
   }
 
   const reference = options.referenceId ? await getCharacter(options.referenceId) : undefined;
-  let candidates: CharacterRecord[] = [];
   if (reference) {
-    candidates = [reference];
-  } else if (!options.forceNew) {
-    candidates = rankCandidates(
-      input.text,
-      embedding,
-      characters,
-      deps.settings.matchSimThreshold,
-    ).map((entry) => entry.character);
+    run.step("embed", "done");
+    return { embedding, candidates: [reference], key: undefined };
   }
+  const ranked = rankCandidates(
+    input.text,
+    embedding,
+    characters,
+    deps.settings.matchSimThreshold,
+  );
   run.step("embed", "done");
-  const key = reference
-    ? undefined
-    : candidateKey(input.text, embedding, characters, deps.settings.matchSimThreshold);
-  return { embedding, candidates, key };
+  return {
+    embedding,
+    candidates: options.forceNew ? [] : ranked.map((entry) => entry.character),
+    key: candidateKey(ranked),
+  };
 }
 
 async function extract(
