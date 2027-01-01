@@ -139,12 +139,23 @@ export function randomSeed(): number {
   return crypto.getRandomValues(new Uint32Array(1))[0] as number;
 }
 
-/** Case-insensitive whole-word search that also works for non-ASCII names. */
-export function mentionsName(text: string, name: string): boolean {
+/** Makes letters equal that a case-insensitive Unicode regex treats as equal. */
+function foldCase(text: string): string {
+  return text.toLowerCase().toUpperCase();
+}
+
+function matchesName(text: string, foldedText: string, name: string): boolean {
   const trimmed = normalizeText(name);
   if (!trimmed) return false;
+  // Compiling the Unicode pattern takes ~1 ms, so rule out names absent after case folding first.
+  if (!foldedText.includes(foldCase(trimmed))) return false;
   const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, "iu").test(text);
+}
+
+/** Case-insensitive whole-word search that also works for non-ASCII names. */
+export function mentionsName(text: string, name: string): boolean {
+  return matchesName(text, foldCase(text), name);
 }
 
 export interface RankedCharacter {
@@ -160,6 +171,7 @@ export function rankCandidates(
   characters: CharacterRecord[],
   matchThreshold: number,
 ): RankedCharacter[] {
+  const foldedText = text ? foldCase(text) : "";
   return characters
     .map((character) => ({
       character,
@@ -167,7 +179,7 @@ export function rankCandidates(
         character.embedding.length === embedding.length
           ? cosineSimilarity(embedding, character.embedding)
           : 0,
-      named: mentionsName(text, character.name),
+      named: foldedText ? matchesName(text, foldedText, character.name) : false,
     }))
     .filter((entry) => entry.named || entry.similarity >= matchThreshold)
     .sort((a, b) => Number(b.named) - Number(a.named) || b.similarity - a.similarity)
