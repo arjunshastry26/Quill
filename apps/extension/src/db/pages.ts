@@ -10,6 +10,8 @@ const BUILD_FAILED = "charviz_pages_failed";
 
 /** Whether the list can be relied on. */
 let complete: Promise<boolean> = Promise.resolve(false);
+/** Whether this start of the background has already made the list. */
+let made = false;
 let changes: Promise<unknown> = Promise.resolve();
 
 /** One change at a time, so that none overwrites another's entry. */
@@ -75,17 +77,20 @@ export async function listedOn(url: string): Promise<string[] | null> {
 
 /**
  * Makes the list if it is missing or does not fit the characters, for instance because an older
- * version saved some in the meantime. Resolves to true if pages may have relied on a wrong list.
+ * version saved some in the meantime. After an update it is made again even if it seems to fit: an
+ * older version can have swapped one character for another, which the stamp may not show.
+ * Resolves to true if pages may have relied on a wrong list.
  */
 export function checkPages(
   stamp: () => Promise<string>,
   sources: () => Promise<{ id: string; sourceUrl: string }[]>,
+  updated = false,
 ): Promise<boolean> {
   const listStamp = chrome.storage.local.get(PAGES_READY).then((stored) => stored[PAGES_READY]);
   const fits = Promise.all([listStamp, stamp()]).then(([listed, actual]) => listed === actual);
-  complete = fits.catch(() => false);
+  complete = fits.then((fit) => fit && !updated).catch(() => false);
   return inOrder(async () => {
-    if (await complete) return false;
+    if ((await complete) || (updated && made)) return false;
     const wrong = (await listStamp) !== undefined;
     try {
       if (wrong) await chrome.storage.local.remove(PAGES_READY);
@@ -96,6 +101,7 @@ export function checkPages(
       for (const { id, sourceUrl } of await sources()) (lists[pageKey(sourceUrl)] ??= []).push(id);
       await chrome.storage.local.set({ ...lists, [PAGES_READY]: await stamp() });
       complete = Promise.resolve(true);
+      made = true;
     } catch (error) {
       console.error(error);
       await chrome.storage.session.set({ [BUILD_FAILED]: true }).catch(console.error);

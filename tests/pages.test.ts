@@ -22,6 +22,7 @@ let tabs: { id: number; url: string }[];
 let told: { tabId: number; message: unknown }[];
 let listener: Listener;
 let connect: (port: object) => void;
+let installed: (details: { reason: string }) => void;
 let db: Db;
 let state: typeof import("../apps/extension/src/background/state");
 
@@ -60,12 +61,13 @@ async function startWorker(): Promise<void> {
       id: "quill",
       getURL: (path: string) => `chrome-extension://quill/${path}`,
       getPlatformInfo: async () => ({}),
-      onInstalled: event,
+      onInstalled: { addListener: (added: typeof installed) => void (installed = added) },
       onStartup: event,
       onConnect: { addListener: (added: typeof connect) => void (connect = added) },
       onMessage: { addListener: (added: Listener) => void (listener = added) },
     },
-    contextMenus: { onClicked: event },
+    contextMenus: { onClicked: event, removeAll: () => undefined },
+    sidePanel: { setPanelBehavior: async () => undefined },
     tabs: {
       get: async (id: number) => tabs.find((tab) => tab.id === id),
       query: async () => tabs,
@@ -290,6 +292,35 @@ describe("the list of pages with characters", () => {
     await olderVersion((store) => store.delete("a"));
     await start();
     expect(await backgroundNeeded(PAGES[0] as string)).toBe(false);
+    await expectSameMarks();
+  });
+
+  it("is made again after an update, even if the stamp of an older version's changes fits", async () => {
+    await db.putCharacter(character("a", PAGES[0] as string, 5));
+    await db.putCharacter(character("b", PAGES[1] as string, 6));
+    // With the clock turned back: still two characters, and the newest is still from 6.
+    await olderVersion((store) => {
+      store.delete("a");
+      store.put(character("c", PAGES[3] as string, 4));
+    });
+    tabs = [{ id: 3, url: PAGES[3] as string }];
+    await startWorker();
+    installed({ reason: "update" });
+    await settled();
+    expect(told).toMatchObject([{ tabId: 3, message: { type: "MARK_PARAGRAPH" } }]);
+    await expectSameMarks();
+    expect(await backgroundNeeded(PAGES[0] as string)).toBe(false);
+  });
+
+  it("is made only once for an update", async () => {
+    await olderVersion((store) => store.put(character("a", PAGES[0] as string, 5)));
+    local = {};
+    const reads = vi.spyOn(IDBObjectStore.prototype, "getAll");
+    await startWorker();
+    installed({ reason: "update" });
+    await settled();
+    // One part with the character, and an empty one that ends the reading.
+    expect(reads).toHaveBeenCalledTimes(2);
     await expectSameMarks();
   });
 
