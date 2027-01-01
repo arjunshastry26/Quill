@@ -80,7 +80,8 @@ function markParagraph(state: PipelineState, characterId: string, name: string):
   sendToTab(state.input.tabId, { type: "MARK_PARAGRAPH", mark }).catch(() => undefined);
 }
 
-const pageOf = (url: string) => url.split("#")[0];
+/** The address without its #anchor, unless the site puts the chapter there: `#/novel/chapter-2`. */
+const pageOf = (url: string) => url.replace(/#(?!!?\/).*$/, "");
 
 /** Whether a portrait would still be matched against the same saved characters, unchanged. */
 function sameCandidates(
@@ -128,8 +129,19 @@ async function recallForScan(input: PipelineInput): Promise<PipelineState | unde
     return undefined;
   }
   const bookmarked = characters.some(({ sourceQuote }) => sourceQuote === painted.input.text);
-  const gone = matchedCharacterId && !characters.some(({ id }) => id === matchedCharacterId);
-  return bookmarked || gone ? undefined : asAskedNow(painted, input);
+  const matched = characters.find(({ id }) => id === matchedCharacterId);
+  if (bookmarked || (matchedCharacterId && !matched)) return undefined;
+  return matched ? withNameOf(matched, asAskedNow(painted, input)) : asAskedNow(painted, input);
+}
+
+/** The character may have been renamed since, and bookmarking this must not undo that. */
+function withNameOf({ name }: CharacterRecord, run: PipelineState): PipelineState {
+  if (!run.result) return run;
+  const edited = run.result.name !== run.result.matchedName;
+  return {
+    ...run,
+    result: { ...run.result, matchedName: name, name: edited ? run.result.name : name },
+  };
 }
 
 /** The tab and page may be different ones today. A newer version on screen wins. */

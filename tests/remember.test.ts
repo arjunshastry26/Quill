@@ -402,6 +402,19 @@ describe("switching Auto-Scan on again", () => {
     expect((await scan(HE, 1, "Marcus walked in.")).mark?.name).toBe("Marcus");
   });
 
+  it("knows chapters apart on sites that put them after the #", async () => {
+    tabs[1]!.url = "https://reader.test/#/tale/chapter-1";
+    await switchOn();
+    expect((await scan(HE, 1, "Ethan walked in.")).mark?.name).toBe("Ethan");
+    await restartBrowser();
+    await switchOn();
+    expect(await paidFor(() => scan(HE, 1, "Ethan walked in."))).toEqual(NOTHING);
+    await restartBrowser();
+    tabs[1]!.url = "https://reader.test/#/tale/chapter-2";
+    await switchOn();
+    expect((await scan(HE, 1, "Marcus walked in.")).mark?.name).toBe("Marcus");
+  });
+
   it("bookmarks what it finds once that setting is on, without adding anyone twice", async () => {
     const change = "Ethan came back with his hair cut short, in a patched green tunic.";
     await switchOn();
@@ -471,6 +484,24 @@ describe("switching Auto-Scan on again", () => {
     await switchOn();
     expect(await paidFor(() => scan(change))).toEqual(SCAN);
     expect(current().result?.mode).toBe("new");
+  });
+
+  it("keeps a new name when an older portrait of that character is bookmarked", async () => {
+    await highlight(ETHAN);
+    await bookmark();
+    const change = "Ethan came back with his hair cut short, in a patched green tunic.";
+    await scan(change);
+    await restartBrowser();
+    await highlight(ETHAN);
+    const { runId, result } = current();
+    await panel({ type: "SAVE_RESULT", runId, name: "Ethan Vale", traits: result!.traits });
+    await restartBrowser();
+    await switchOn();
+    expect(await paidFor(() => scan(change))).toEqual(NOTHING);
+    expect(current().result).toMatchObject({ name: "Ethan Vale", matchedName: "Ethan Vale" });
+    await bookmark();
+    const names = (await characters.getAllCharacters()).map(({ name }) => name);
+    expect(names).toEqual(["Ethan Vale"]);
   });
 
   it("does not replace the portrait the reader is waiting for", async () => {

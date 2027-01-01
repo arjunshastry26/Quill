@@ -124,7 +124,11 @@ function CharacterModal(props: {
   );
 }
 
-const Card = memo(function Card(props: {
+/**
+ * Four lines on every card, so that all rows have the same height. The room is counted in lines and
+ * not in rem, because Chrome's minimum font size makes the letters larger but not a rem.
+ */
+export const Card = memo(function Card(props: {
   character: CharacterRecord;
   position: number;
   total: number;
@@ -147,16 +151,17 @@ const Card = memo(function Card(props: {
         onFocus={() => props.onFocus(character.id)}
       >
         <BlobImage blob={character.imageBlob} alt="" className="aspect-square w-full object-cover" />
-        <span className="block h-[5.5rem] space-y-0.5 p-2">
+        <span className="block space-y-0.5 p-2">
           <span className="block truncate font-semibold">{character.name}</span>
           {character.chapter && (
             <span className="block truncate text-xs text-gold">{character.chapter}</span>
           )}
-          <span className="line-clamp-2 text-xs text-soft">
+          <span className="line-clamp-2 min-h-[2lh] text-xs text-soft">
             {knownTraits(character)
               .map(([, value]) => value)
               .join(", ")}
           </span>
+          {!character.chapter && <span className="block h-[1lh] text-xs" />}
         </span>
       </button>
     </li>
