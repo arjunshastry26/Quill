@@ -203,6 +203,45 @@ it("measures only the near paragraphs of an element that holds them all", async 
   }
 });
 
+it("remembers where the text is when the page is read again", async () => {
+  page.units = chapter(1000);
+  scanner.start();
+  await wait(2_400);
+  page.reads = 0;
+  change("childList");
+  expect((await tick()).measured).toBeLessThanOrEqual(5);
+  expect(page.reads).toBe(1);
+});
+
+it.each(["scrolls", "grows"])("sees text that moves because the element around it %s", async (cause) => {
+  let scrolled = 0;
+  let height = HEIGHT;
+  const story = {
+    ...element(() => column(0, cause === "grows" ? 100 * height : 900)),
+    get scrollTop() {
+      return scrolled;
+    },
+    scrollHeight: 100 * HEIGHT,
+  };
+  page.units = Array.from({ length: 100 }, (_, i) =>
+    paragraph(`P${i}`, () => column(i * height - scrolled, height), story),
+  );
+  scanner.start();
+  await wait(2_400);
+  expect(names()).toEqual(["P0", "P1", "P2", "P3", "P4", "P5"]);
+  accepted = [];
+  if (cause === "scrolls") scrolled = 40 * HEIGHT;
+  else {
+    // Narrower lines make every paragraph longer, as when the window is made smaller.
+    height = 450;
+    scrollY = 40 * 450;
+  }
+  await wait(4 * TICK);
+  expect(names()).toEqual(
+    cause === "scrolls" ? ["P40", "P41", "P42", "P43", "P44", "P45"] : ["P40", "P41"],
+  );
+});
+
 it("sees a jump to the end at the next look, without being told of it", async () => {
   page.units = chapter(1000);
   scanner.start();

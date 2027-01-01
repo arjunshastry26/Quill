@@ -97,7 +97,9 @@ export class AutoScanner {
     const now = performance.now();
     const sinceRead = now - this.readAt;
     // Some readers keep replacing their elements, which leaves the last reading pointing at nothing.
-    const detached = this.units.some((unit) => !unit.pieces[0]?.node.isConnected);
+    // Removed text is reported before this runs, unless it was hidden or all of the page is new.
+    const suspects = this.stale || this.unsure ? this.units : this.units.slice(0, 1);
+    const detached = suspects.some((unit) => !unit.pieces[0]?.node.isConnected);
     const due =
       sinceRead >= (this.unsure ? REREAD_MS : QUIET_REREAD_MS) ||
       (this.stale && sinceRead >= TICK_MS * 2);
