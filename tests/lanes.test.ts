@@ -122,8 +122,8 @@ describe("createLaneRunner", () => {
     });
     expect(lanes.isReaderActive()).toBe(false);
 
-    // Repainting an Auto-Scan portrait (input.mode === "auto") runs via enqueueForRun on reader lane.
-    const repaint = lanes.enqueueForRun("auto-run-1", async () => {
+    // Repainting an Auto-Scan portrait (input.mode === "auto") runs via enqueueFor on reader lane.
+    const repaint = lanes.enqueueFor("auto-run-1", async () => {
       await repaintGate.promise;
     });
     expect(lanes.isReaderActive()).toBe(true);
@@ -143,22 +143,22 @@ describe("createLaneRunner", () => {
     const repaint2 = deferred();
     const order: string[] = [];
 
-    const firstJob = lanes.enqueueForRun("run-a", async () => {
+    const firstJob = lanes.enqueueFor("run-a", async () => {
       order.push("repaint1:start");
       await repaint1.promise;
       order.push("repaint1:end");
     });
 
     // Waiting for an unrelated run completes immediately.
-    await lanes.waitForRun("run-b");
+    await lanes.waitFor("run-b");
     order.push("save-b:ran");
 
-    const waitA = lanes.waitForRun("run-a").then(() => {
+    const waitA = lanes.waitFor("run-a").then(() => {
       order.push("save-a:ready");
     });
 
     // A second repaint queued for the same run keeps the save waiting.
-    const secondJob = lanes.enqueueForRun("run-a", async () => {
+    const secondJob = lanes.enqueueFor("run-a", async () => {
       order.push("repaint2:start");
       await repaint2.promise;
       order.push("repaint2:end");
@@ -194,7 +194,7 @@ describe("dedupAutoSaveTarget", () => {
 
     const autoSave = (state: PipelineState) =>
       lanes.enqueue("save", async () => {
-        const target = await dedupAutoSaveTarget(state, state.result as NonNullable<PipelineState["result"]>);
+        const target = await dedupAutoSaveTarget(state, state.result as NonNullable<PipelineState["result"]>, 0);
         return saveResult(target.state, target.edits);
       });
 
@@ -214,7 +214,7 @@ describe("dedupAutoSaveTarget", () => {
 
     const autoSave = (state: PipelineState) =>
       lanes.enqueue("save", async () => {
-        const target = await dedupAutoSaveTarget(state, state.result as NonNullable<PipelineState["result"]>);
+        const target = await dedupAutoSaveTarget(state, state.result as NonNullable<PipelineState["result"]>, 0);
         return saveResult(target.state, target.edits);
       });
 
@@ -225,5 +225,21 @@ describe("dedupAutoSaveTarget", () => {
 
     expect(await getCharactersByNovel(novelA)).toHaveLength(1);
     expect(await getCharactersByNovel(novelB)).toHaveLength(1);
+  });
+
+  it("keeps two people apart when the older card was saved before this run started", async () => {
+    const novelKey = `dedup-older-${novelSeq}`;
+    const save = async (state: PipelineState, newSince: number) => {
+      const target = await dedupAutoSaveTarget(state, state.result as NonNullable<PipelineState["result"]>, newSince);
+      return saveResult(target.state, target.edits);
+    };
+    await save(makeDoneState(novelKey, "Hooded stranger", 1, traits({ hair: "silver" })), 0);
+    await save(
+      makeDoneState(novelKey, "Hooded stranger", 2, traits({ hair: "black" })),
+      Date.now() + 1,
+    );
+
+    const characters = await getCharactersByNovel(novelKey);
+    expect(characters.map((character) => character.traits.hair).sort()).toEqual(["black", "silver"]);
   });
 });

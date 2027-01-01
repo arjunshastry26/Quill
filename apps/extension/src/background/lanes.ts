@@ -10,10 +10,10 @@ export interface LaneRunner {
   enqueue<T>(lane: Lane, job: () => Promise<T>): Promise<T>;
   /** True while a reader-lane job (manual highlight or regenerate) is queued or running. */
   isReaderActive(): boolean;
-  /** Runs a reader-lane job bound to `runId` so saves of that run wait for it to finish. */
-  enqueueForRun<T>(runId: string, job: () => Promise<T>): Promise<T>;
-  /** Resolves once no reader-lane job is queued or running for `runId`. */
-  waitForRun(runId: string): Promise<void>;
+  /** Runs a reader-lane job that others can wait for by `key`: a run id or a passage. */
+  enqueueFor<T>(key: string, job: () => Promise<T>): Promise<T>;
+  /** Resolves once no reader-lane job is queued or running for `key`. */
+  waitFor(key: string): Promise<void>;
 }
 
 const KEEP_ALIVE_MS = 20_000;
@@ -27,7 +27,7 @@ export function createLaneRunner(
     save: Promise.resolve(),
   };
   let readerPending = 0;
-  const inFlightRuns = new Map<string, Promise<unknown>>();
+  const inFlight = new Map<string, Promise<unknown>>();
 
   function enqueue<T>(lane: Lane, job: () => Promise<T>): Promise<T> {
     if (lane === "reader") readerPending += 1;
@@ -47,34 +47,34 @@ export function createLaneRunner(
     return next;
   }
 
-  function enqueueForRun<T>(runId: string, job: () => Promise<T>): Promise<T> {
+  function enqueueFor<T>(key: string, job: () => Promise<T>): Promise<T> {
     let tracked: Promise<void> | undefined;
     const next = enqueue("reader", async () => {
       try {
         return await job();
       } finally {
-        if (inFlightRuns.get(runId) === tracked) inFlightRuns.delete(runId);
+        if (inFlight.get(key) === tracked) inFlight.delete(key);
       }
     });
     tracked = next.then(
       () => undefined,
       () => undefined,
     );
-    inFlightRuns.set(runId, tracked);
+    inFlight.set(key, tracked);
     return next;
   }
 
-  async function waitForRun(runId: string): Promise<void> {
-    while (inFlightRuns.has(runId)) {
-      await inFlightRuns.get(runId);
+  async function waitFor(key: string): Promise<void> {
+    while (inFlight.has(key)) {
+      await inFlight.get(key);
     }
   }
 
   return {
     enqueue,
     isReaderActive: () => readerPending > 0,
-    enqueueForRun,
-    waitForRun,
+    enqueueFor,
+    waitFor,
   };
 }
 
@@ -86,6 +86,8 @@ export function createLaneRunner(
 export async function dedupAutoSaveTarget(
   state: PipelineState,
   edits: { name: string; traits: CharacterTraits },
+  /** Only cards made since this moment count. Older ones were already offered to the model. */
+  newSince: number,
 ): Promise<{ state: PipelineState; edits: { name: string; traits: CharacterTraits } }> {
   const { result, input } = state;
   if (!result || result.savedCharacterId !== null || result.matchedCharacterId !== null) {
@@ -95,7 +97,9 @@ export async function dedupAutoSaveTarget(
   if (!targetName) return { state, edits };
   const characters = await getCharactersByNovel(input.novelKey);
   const existing = characters.find(
-    (character) => normalizeText(character.name).toLowerCase() === targetName,
+    (character) =>
+      character.createdAt >= newSince &&
+      normalizeText(character.name).toLowerCase() === targetName,
   );
   if (!existing) return { state, edits };
   return {

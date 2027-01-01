@@ -48,6 +48,7 @@ const MENU_ID = "charviz-visualize";
 /* ---------- Running work ---------- */
 
 const lanes = createLaneRunner();
+const passageKey = (input: PipelineInput) => `${input.novelKey}\n${normalizeText(input.text)}`;
 
 async function createDeps(publish: (state: PipelineState) => void): Promise<PipelineDeps> {
   const settings = await getSettings();
@@ -71,19 +72,24 @@ function markParagraph(state: PipelineState, characterId: string, name: string):
 }
 
 async function save(
-  state: PipelineState,
+  /** Read inside the lane, so a second click sees what the first one saved. */
+  load: () => Promise<PipelineState>,
   edits: { name: string; traits: CharacterTraits },
-  options: { autoSave?: boolean } = {},
+  /** Auto-save only: cards made since this moment may be the same new person. */
+  newSince?: number,
 ): Promise<PipelineState> {
   const saved = await lanes.enqueue("save", async () => {
-    const target = options.autoSave ? await dedupAutoSaveTarget(state, edits) : { state, edits };
-    return saveResult(target.state, target.edits);
+    const state = await load();
+    const target =
+      newSince === undefined ? { state, edits } : await dedupAutoSaveTarget(state, edits, newSince);
+    const done = await saveResult(target.state, target.edits);
+    if (lanes.isReaderActive() && getSnapshot().current?.runId !== done.runId) {
+      dropUnsaved(done.runId);
+    } else {
+      showRun(done);
+    }
+    return done;
   });
-  if (lanes.isReaderActive() && getSnapshot().current?.runId !== saved.runId) {
-    dropUnsaved(saved.runId);
-  } else {
-    showRun(saved);
-  }
   patchState({ codexRevision: getSnapshot().codexRevision + 1 });
   if (saved.result?.savedCharacterId) {
     markParagraph(saved, saved.result.savedCharacterId, saved.result.name);
@@ -92,12 +98,13 @@ async function save(
 }
 
 async function run(input: PipelineInput, options: RunOptions = {}): Promise<PipelineState> {
-  return lanes.enqueue("reader", async () => {
+  return lanes.enqueueFor(passageKey(input), async () => {
+    const startedAt = Date.now();
     const deps = await createDeps(showRun);
     const state = await runPipeline(input, options, deps);
     if (options.referenceId && state.status === "done") patchState({ pinnedReference: null });
     if (deps.settings.autoSave && state.status === "done" && state.result) {
-      return save(state, state.result, { autoSave: true });
+      return save(async () => state, state.result, options.forceNew ? undefined : startedAt);
     }
     return state;
   });
@@ -119,6 +126,9 @@ function isFatal(state: PipelineState): boolean {
 
 async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
   const state = await lanes.enqueue("scan", async () => {
+    // The reader is already having this passage painted, so do not pay for it twice.
+    await lanes.waitFor(passageKey(input));
+    const startedAt = Date.now();
     // Show a portrait that is still waiting to be bookmarked instead of painting it again.
     const painted = findUnsaved(input.novelKey, normalizeText(input.text));
     if (painted?.status === "done") {
@@ -136,7 +146,7 @@ async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
     });
     const result = await runPipeline(input, {}, deps);
     if (deps.settings.autoSave && result.status === "done" && result.result) {
-      return save(result, result.result, { autoSave: true });
+      return save(async () => result, result.result, startedAt);
     }
     return result;
   });
@@ -285,17 +295,19 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
       return null;
     case "REGENERATE":
-      await lanes.enqueueForRun(message.runId, async () =>
-        regenerate(
+      await lanes.enqueueFor(message.runId, async () => {
+        // A bookmark that was pressed first must be part of what is repainted.
+        await lanes.enqueue("save", async () => undefined);
+        return regenerate(
           await withPortrait(requireRun(message.runId)),
           message,
           await createDeps(showRun),
-        ),
-      );
+        );
+      });
       return null;
     case "SAVE_RESULT":
-      await lanes.waitForRun(message.runId);
-      await save(await withPortrait(requireRun(message.runId)), message);
+      await lanes.waitFor(message.runId);
+      await save(() => withPortrait(requireRun(message.runId)), message);
       return null;
     case "RESTORE_RUN":
       restoreRun(message.runId);
