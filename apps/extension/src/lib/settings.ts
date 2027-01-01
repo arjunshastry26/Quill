@@ -12,13 +12,21 @@ const THRESHOLD_MAX: Record<keyof Thresholds, number> = {
   matchSimThreshold: 1,
 };
 
+/** Releases up to 1.4.1 used this Worker, and 1.3.0 saved its address with every setting. */
+const RETIRED_PROXY_URL = "https://charviz-proxy.pidapa-indira.workers.dev";
+
+/** The Worker address the reader's settings hold, or "" to use the one built in. */
+function savedProxyUrl({ proxyUrl }: Partial<Settings>): string {
+  const url = typeof proxyUrl === "string" ? proxyUrl.trim() : "";
+  return url.replace(/\/+$/, "") === RETIRED_PROXY_URL ? "" : url;
+}
+
 /** Fills gaps with defaults and discards values of the wrong type or out of range. */
 export function normalizeSettings(stored: unknown): Settings {
   const raw = (typeof stored === "object" && stored !== null ? stored : {}) as Partial<Settings>;
   const settings: Settings = { ...DEFAULT_SETTINGS };
   // An address saved by an earlier version still wins over the one built in.
-  const savedUrl = typeof raw.proxyUrl === "string" ? raw.proxyUrl.trim() : "";
-  settings.proxyUrl = savedUrl || (import.meta.env.VITE_PROXY_URL ?? settings.proxyUrl);
+  settings.proxyUrl = savedProxyUrl(raw) || (import.meta.env.VITE_PROXY_URL ?? settings.proxyUrl);
   if (typeof raw.proxyToken === "string") settings.proxyToken = raw.proxyToken.trim();
   settings.proxyToken ||= import.meta.env.VITE_PROXY_TOKEN ?? "";
   if (raw.artStyle && Object.hasOwn(ART_STYLES, raw.artStyle)) settings.artStyle = raw.artStyle;
@@ -49,7 +57,7 @@ export function updateSettings(patch: Partial<Settings>): Promise<Settings> {
     const settings = normalizeSettings({ ...prev, ...patch });
     const toStore: Partial<Settings> = { ...settings };
     // Avoid persisting env-derived defaults so future rebuilds can update the proxy URL or token.
-    if (!(typeof prev.proxyUrl === "string" && prev.proxyUrl.trim()) && !("proxyUrl" in patch)) {
+    if (!savedProxyUrl(prev) && !("proxyUrl" in patch)) {
       delete toStore.proxyUrl;
     }
     if (!(typeof prev.proxyToken === "string" && prev.proxyToken.trim()) && !("proxyToken" in patch)) {
