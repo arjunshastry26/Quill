@@ -28,6 +28,7 @@ import type {
 import type { z } from "zod";
 import type { WorkerEnv } from "./env";
 import {
+  MAX_TRAIT_CHARS,
   chatResponseSchema,
   embeddingResponseSchema,
   extractionSchema,
@@ -246,14 +247,13 @@ function promptFromTraits(extraction: CharacterExtraction, artStyle: string): st
 
 /** Enforces the invariants the caller relies on, whatever the model answered. */
 function reconcile(extraction: CharacterExtraction, request: ExtractRequest): CharacterExtraction {
-  const profiles = request.forceNew ? [] : request.matchedProfiles;
   const result = { ...extraction };
 
   if (result.mode === "update") {
     const name = result.character_name.trim().toLowerCase();
     const match =
-      profiles.find((profile) => profile.id === result.matched_character_id) ??
-      profiles.find((profile) => profile.name.trim().toLowerCase() === name);
+      request.matchedProfiles.find((profile) => profile.id === result.matched_character_id) ??
+      request.matchedProfiles.find((profile) => profile.name.trim().toLowerCase() === name);
     if (match) {
       result.matched_character_id = match.id;
     } else {
@@ -266,6 +266,15 @@ function reconcile(extraction: CharacterExtraction, request: ExtractRequest): Ch
   if (result.mode !== "update") result.matched_character_id = null;
   if (result.mode === "skip") return result;
 
+  const clampTrait = (value: string) => value.trim().slice(0, MAX_TRAIT_CHARS);
+  result.traits = {
+    hair: clampTrait(result.traits.hair),
+    eyes: clampTrait(result.traits.eyes),
+    outfit: clampTrait(result.traits.outfit),
+    build: clampTrait(result.traits.build),
+    accessories: clampTrait(result.traits.accessories),
+    extra: clampTrait(result.traits.extra),
+  };
   result.character_name = result.character_name.trim().slice(0, 200) || "Unnamed character";
   const prompt = result.image_prompt.trim() || promptFromTraits(result, request.artStyle);
   result.image_prompt = prompt.slice(0, MAX_PROMPT_CHARS);
