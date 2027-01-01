@@ -6,6 +6,7 @@ import {
   MAX_PREVIOUS_PORTRAITS,
   MAX_PROMPT_CHARS,
   MIN_SELECTION_CHARS,
+  RECIPE_VERSION,
   TRAIT_KEYS,
   UNSPECIFIED,
   cosineSimilarity,
@@ -21,6 +22,7 @@ import type {
   PipelineState,
   PipelineStep,
   SeenOutcome,
+  SeenParagraphRecord,
   Settings,
   StepStatus,
 } from "@charviz/shared";
@@ -55,6 +57,8 @@ export interface RunOptions {
   forceNew?: boolean;
   /** A character whose portrait must be used as the edit reference. */
   referenceId?: string | null;
+  /** When Auto-Scan was switched on here. Older verdicts only count if they still hold. */
+  switchedOnAt?: number | undefined;
 }
 
 const EDIT_LEAD =
@@ -182,6 +186,18 @@ export function rankCandidates(
     .slice(0, MAX_MATCHED_PROFILES);
 }
 
+/** Names the saved characters a passage could match, and changes when one of them does. */
+export function candidateKey(
+  text: string,
+  embedding: Float32Array,
+  characters: CharacterRecord[],
+  matchThreshold: number,
+): string {
+  return rankCandidates(text, embedding, characters, matchThreshold)
+    .map(({ character }) => `${character.id}@${character.updatedAt}`)
+    .join(" ");
+}
+
 function isSpecified(value: string): boolean {
   const normalized = value.trim().toLowerCase();
   return normalized !== "" && normalized !== UNSPECIFIED;
@@ -255,6 +271,7 @@ export async function markSeen(
     outcome,
     ...(characterId === undefined ? {} : { characterId }),
     createdAt: Date.now(),
+    version: RECIPE_VERSION,
   });
 }
 
@@ -264,6 +281,17 @@ const SEEN_MESSAGES: Record<SeenOutcome, string> = {
   duplicate: "This paragraph was scanned before and repeats a known character",
   visualized: "This paragraph has already been visualized",
 };
+
+/**
+ * Switching Auto-Scan on means "look at this page", so a paragraph whose portrait is gone is
+ * painted again. "Nothing here" and a character who is still bookmarked need no second look.
+ */
+async function stillHolds(seen: SeenParagraphRecord, switchedOnAt?: number): Promise<boolean> {
+  if (switchedOnAt === undefined || seen.createdAt >= switchedOnAt) return true;
+  if (seen.version !== RECIPE_VERSION) return false;
+  if (seen.characterId) return (await getCharacter(seen.characterId)) !== undefined;
+  return seen.outcome === "skipped_gate" || seen.outcome === "skipped_extract";
+}
 
 async function checkPassage(run: Run, options: RunOptions): Promise<void> {
   const { input } = run.state;
@@ -285,7 +313,7 @@ async function checkPassage(run: Run, options: RunOptions): Promise<void> {
     throw new SkipRun({ kind: "filter", message: verdict.reason, canOverride: true });
   }
   const seen = await getSeen(seenKey(input.novelKey, await sha256Hex(input.text)));
-  if (seen) {
+  if (seen && (await stillHolds(seen, options.switchedOnAt))) {
     throw new SkipRun({
       kind: "seen",
       message: SEEN_MESSAGES[seen.outcome],
@@ -312,11 +340,18 @@ async function runGate(run: Run, deps: PipelineDeps, options: RunOptions): Promi
   run.step("gate", "done");
 }
 
+interface Matches {
+  embedding: Float32Array;
+  candidates: CharacterRecord[];
+  /** See `PipelineResult.candidates`. */
+  key: string | undefined;
+}
+
 async function findCandidates(
   run: Run,
   deps: PipelineDeps,
   options: RunOptions,
-): Promise<{ embedding: Float32Array; candidates: CharacterRecord[] }> {
+): Promise<Matches> {
   const { input } = run.state;
   run.step("embed", "running");
   const response = await deps.api.embed(input.text);
@@ -349,15 +384,17 @@ async function findCandidates(
     ).map((entry) => entry.character);
   }
   run.step("embed", "done");
-  return { embedding, candidates };
+  const key = reference
+    ? undefined
+    : candidateKey(input.text, embedding, characters, deps.settings.matchSimThreshold);
+  return { embedding, candidates, key };
 }
 
 async function extract(
   run: Run,
   deps: PipelineDeps,
   options: RunOptions,
-  embedding: Float32Array,
-  candidates: CharacterRecord[],
+  { embedding, candidates, key }: Matches,
 ): Promise<PipelineResult> {
   const { input } = run.state;
   run.step("extract", "running");
@@ -399,6 +436,7 @@ async function extract(
     isEdit: false,
     savedCharacterId: null,
     savedSeed: null,
+    candidates: key,
   };
   run.update({ result });
   run.step("extract", "done");
@@ -415,8 +453,8 @@ export async function runPipeline(
   try {
     await checkPassage(run, options);
     await runGate(run, deps, options);
-    const { embedding, candidates } = await findCandidates(run, deps, options);
-    const result = await extract(run, deps, options, embedding, candidates);
+    const matches = await findCandidates(run, deps, options);
+    const result = await extract(run, deps, options, matches);
     await renderInto(run, deps, result, result.mode === "update");
     await markSeen(run.state.input, "visualized");
     return run.finish();

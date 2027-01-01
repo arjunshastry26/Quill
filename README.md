@@ -114,7 +114,7 @@ flowchart LR
 The extension never holds your Sarvam key. It talks to a small Cloudflare Worker that you own, and the Worker calls the models.
 
 > [!NOTE]
-> **Your library stays with you.** Bookmarks, portraits and settings are stored in your browser. To paint a portrait, the passage and a little surrounding text go through your Worker to Sarvam. The image prompt goes to Cloudflare, along with the saved portrait if one is being edited. A random install ID goes with each request, only to count daily portraits.
+> **Your library stays with you.** Bookmarks, portraits and settings are stored in your browser. So are the last 30 portraits you did not bookmark, with their passages, so that coming back to a page does not paint them again. They stay after you close the browser, until newer ones replace them or you remove the extension. Portraits from private windows are not kept this way. To paint a portrait, the passage and a little surrounding text go through your Worker to Sarvam. The image prompt goes to Cloudflare, along with the saved portrait if one is being edited. A random install ID goes with each request, only to count daily portraits.
 
 ## Get started
 

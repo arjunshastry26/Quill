@@ -11,6 +11,12 @@ export const SARVAM_PRISM_URL = "https://api.sarvam.ai/v2/systemone";
 export const SARVAM_EMBEDDINGS_URL = "https://api.sarvam.ai/v2/embeddings";
 export const SARVAM_CHAT_URL = "https://api.sarvam.ai/v2/chat/completions";
 
+/**
+ * Raise this whenever a prompt, model, threshold or art style below changes, here or in the Worker.
+ * Portraits and Auto-Scan verdicts remembered from an older version are then not used again.
+ */
+export const RECIPE_VERSION = 1;
+
 /* ---------- Limits ---------- */
 
 export const EMBEDDING_DIMENSIONS = 768;

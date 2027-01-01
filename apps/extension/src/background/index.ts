@@ -15,18 +15,24 @@ import type {
   ScanReply,
 } from "@charviz/shared";
 import {
-  clearSeen,
   deleteCharacter,
   getCharacter,
   getCharactersByNovel,
+  trimSeen,
 } from "../db/charvizDb";
+import {
+  forgetCharacter,
+  forgetPassage,
+  recallPainted,
+  rememberPainted,
+} from "../db/paintedDb";
 import { createApiClient } from "../lib/apiClient";
 import { getClientId } from "../lib/clientId";
 import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
 import { createLaneRunner, dedupAutoSaveTarget } from "./lanes";
-import { regenerate, runPipeline, saveResult } from "./pipeline";
+import { candidateKey, regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import {
   addUnsaved,
@@ -44,6 +50,8 @@ import {
 import type { Change } from "./state";
 
 const MENU_ID = "charviz-visualize";
+/** About 40 long chapters. */
+const MAX_SEEN_PER_NOVEL = 5000;
 
 /* ---------- Running work ---------- */
 
@@ -71,6 +79,49 @@ function markParagraph(state: PipelineState, characterId: string, name: string):
   sendToTab(state.input.tabId, { type: "MARK_PARAGRAPH", mark }).catch(() => undefined);
 }
 
+const pageOf = (url: string) => url.split("#")[0];
+
+/**
+ * The portrait this highlight would lead to, if it is already painted: same page, art style and
+ * saved characters to match. The same words elsewhere in a novel can describe someone else.
+ */
+async function recallForReader(
+  input: PipelineInput,
+  loading: Promise<PipelineDeps>,
+): Promise<PipelineState | undefined> {
+  const painted = await recallPainted(input.novelKey, input.text);
+  const result = painted?.result;
+  if (!painted || result?.candidates === undefined) return undefined;
+  const { artStyle, matchSimThreshold } = (await loading).settings;
+  if (result.artStyle !== artStyle || pageOf(painted.input.url) !== pageOf(input.url)) {
+    return undefined;
+  }
+  const { text } = painted.input;
+  const characters = await getCharactersByNovel(input.novelKey);
+  const embedding = Float32Array.from(result.embedding);
+  const key = candidateKey(text, embedding, characters, matchSimThreshold);
+  return key === result.candidates ? asAskedNow(painted, input) : undefined;
+}
+
+/** A portrait Auto-Scan may show again. Bookmarked passages keep their own mark instead. */
+async function recallForScan(input: PipelineInput): Promise<PipelineState | undefined> {
+  const painted = await recallPainted(input.novelKey, input.text);
+  if (!painted?.result) return undefined;
+  const { artStyle, matchedCharacterId } = painted.result;
+  if (artStyle !== (await getSettings()).artStyle) return undefined;
+  const characters = await getCharactersByNovel(input.novelKey);
+  const bookmarked = characters.some(({ sourceQuote }) => sourceQuote === painted.input.text);
+  const gone = matchedCharacterId && !characters.some(({ id }) => id === matchedCharacterId);
+  return bookmarked || gone ? undefined : asAskedNow(painted, input);
+}
+
+/** The tab and page may be different ones today. A newer version on screen wins. */
+function asAskedNow(painted: PipelineState, input: PipelineInput): PipelineState {
+  const live = findRun(painted.runId);
+  const run = live?.status === "done" && live.result?.imageDataUrl ? live : painted;
+  return { ...run, input: { ...input, text: painted.input.text } };
+}
+
 async function save(
   /** Read inside the lane, so a second click sees what the first one saved. */
   load: () => Promise<PipelineState>,
@@ -82,6 +133,8 @@ async function save(
     const state = await load();
     const target =
       newSince === undefined ? { state, edits } : await dedupAutoSaveTarget(state, edits, newSince);
+    // First, so that Chrome stopping us in between cannot offer a bookmarked portrait as a new one.
+    void forgetPassage(state.input.novelKey, state.input.text);
     const done = await saveResult(target.state, target.edits);
     if (lanes.isReaderActive() && getSnapshot().current?.runId !== done.runId) {
       dropUnsaved(done.runId);
@@ -97,21 +150,35 @@ async function save(
   return saved;
 }
 
-async function run(input: PipelineInput, options: RunOptions = {}): Promise<PipelineState> {
+async function run(
+  input: PipelineInput,
+  options: RunOptions = {},
+  /** Show the portrait this passage already has, instead of painting another. */
+  reuse = false,
+): Promise<PipelineState> {
   return lanes.enqueueFor(passageKey(input), async () => {
     const startedAt = Date.now();
-    const deps = await createDeps(showRun);
-    const state = await runPipeline(input, options, deps);
+    const loading = createDeps(showRun);
+    // Side by side, so that a new passage does not wait for the lookup.
+    const [deps, painted] = await Promise.all([
+      loading,
+      reuse ? recallForReader(input, loading).catch(() => undefined) : undefined,
+    ]);
+    if (painted) showRun(painted);
+    const state = painted ?? (await runPipeline(input, options, deps));
     if (options.referenceId && state.status === "done") patchState({ pinnedReference: null });
     if (deps.settings.autoSave && state.status === "done" && state.result) {
-      return save(async () => state, state.result, options.forceNew ? undefined : startedAt);
+      const full = painted ? await withPortrait(state) : state;
+      return save(async () => full, state.result, options.forceNew ? undefined : startedAt);
     }
+    if (!painted) void rememberPainted(state);
     return state;
   });
 }
 
 function runManual(input: PipelineInput): Promise<PipelineState> {
-  return run(input, { referenceId: getSnapshot().pinnedReference?.id ?? null });
+  const referenceId = getSnapshot().pinnedReference?.id ?? null;
+  return run(input, { referenceId }, referenceId === null);
 }
 
 /** Failures that would repeat for every following paragraph. */
@@ -135,6 +202,12 @@ async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
       if (!lanes.isReaderActive()) showRun(painted);
       return painted;
     }
+    const recalled = await recallForScan(input).catch(() => undefined);
+    if (recalled) {
+      if (!lanes.isReaderActive()) showRun(recalled);
+      else if (!findRun(recalled.runId)) addUnsaved(recalled);
+      return recalled;
+    }
     // Most paragraphs lead nowhere. Only a portrait or a failure may replace what is on screen.
     const deps = await createDeps((next) => {
       if (lanes.isReaderActive()) {
@@ -144,10 +217,13 @@ async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
         showRun(next);
       }
     });
-    const result = await runPipeline(input, {}, deps);
+    const { switchedOn } = getSnapshot().autoScan[input.tabId ?? -1] ?? {};
+    const switchedOnAt = switchedOn?.novelKey === input.novelKey ? switchedOn.at : undefined;
+    const result = await runPipeline(input, { switchedOnAt }, deps);
     if (deps.settings.autoSave && result.status === "done" && result.result) {
       return save(async () => result, result.result, startedAt);
     }
+    void rememberPainted(result);
     return result;
   });
 
@@ -190,6 +266,7 @@ async function toInput(
     novelKey: resolveNovelKey(url, novelOverrides),
     mode,
     tabId: tab.id,
+    ...(tab.incognito ? { incognito: true } : {}),
   };
 }
 
@@ -256,14 +333,21 @@ function requireRun(runId: string): PipelineState {
 async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
   const message: BackgroundToContentMessage = { type: "SET_AUTOSCAN", enabled };
   if (enabled) {
-    // Switching on means "look at this page", so earlier verdicts on this novel are dropped.
     const { url = "" } = await chrome.tabs.get(tabId);
-    await clearSeen(resolveNovelKey(url, (await getSettings()).novelOverrides));
+    const novelKey = resolveNovelKey(url, (await getSettings()).novelOverrides);
+    await trimSeen(novelKey, MAX_SEEN_PER_NOVEL);
+    setAutoScan(tabId, {
+      enabled,
+      scanned: 0,
+      skipped: 0,
+      queued: 0,
+      readable: true,
+      // Earlier verdicts on this novel now only count if they still hold.
+      switchedOn: { novelKey, at: Date.now() },
+    });
+  } else {
+    setAutoScan(tabId, null);
   }
-  setAutoScan(
-    tabId,
-    enabled ? { enabled, scanned: 0, skipped: 0, queued: 0, readable: true } : null,
-  );
   try {
     await sendToTab(tabId, message);
   } catch {
@@ -298,11 +382,13 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await lanes.enqueueFor(message.runId, async () => {
         // A bookmark that was pressed first must be part of what is repainted.
         await lanes.enqueue("save", async () => undefined);
-        return regenerate(
+        const state = await regenerate(
           await withPortrait(requireRun(message.runId)),
           message,
           await createDeps(showRun),
         );
+        void rememberPainted(state);
+        return state;
       });
       return null;
     case "SAVE_RESULT":
@@ -328,6 +414,7 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
     case "DELETE_CHARACTER":
       await lanes.enqueue("save", async () => {
         await deleteCharacter(message.characterId);
+        void forgetCharacter(message.characterId);
         const { pinnedReference, codexRevision } = getSnapshot();
         patchState({
           codexRevision: codexRevision + 1,

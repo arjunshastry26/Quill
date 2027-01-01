@@ -37,6 +37,8 @@ export interface SeenParagraphRecord {
   outcome: SeenOutcome;
   characterId?: string;
   createdAt: number;
+  /** The `RECIPE_VERSION` it was decided with. Missing on records from before versions. */
+  version?: number;
 }
 
 /* ---------- Worker API ---------- */
@@ -195,6 +197,8 @@ export interface PipelineInput {
   novelKey: string;
   mode: RunMode;
   tabId?: number | undefined;
+  /** Read in a private window, so it must not be remembered. */
+  incognito?: boolean | undefined;
 }
 
 export interface PipelineSkip {
@@ -220,6 +224,8 @@ export interface PipelineResult {
   isEdit: boolean;
   savedCharacterId: string | null;
   savedSeed: number | null;
+  /** Which saved characters could have matched when this was extracted. Missing if the reader chose one. */
+  candidates?: string | undefined;
 }
 
 export interface PipelineError {
@@ -246,6 +252,8 @@ export interface AutoScanStats {
   queued: number;
   /** False when the page has no text to read, such as a chapter shown as images. */
   readable: boolean;
+  /** When the reader switched it on, and for which novel. */
+  switchedOn?: { novelKey: string; at: number } | undefined;
 }
 
 export interface ExtensionSnapshot {
