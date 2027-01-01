@@ -3,15 +3,14 @@ import type { PortraitQuota } from "@charviz/shared";
 import type { WorkerEnv } from "./env";
 import { ApiError } from "./utils";
 
-const RECORD_KEY = "today";
+const TOTAL_KEY = "total";
 const DAY_MS = 86_400_000;
 const CLIENT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
-/** Everyone's portraits for one UTC day. Yesterday's record is dropped on the next change. */
-interface DayRecord {
+/** Portraits painted on one UTC day: by everyone (TOTAL_KEY), or by one install (its own key). */
+interface DayCount {
   day: number;
-  total: number;
-  clients: Record<string, number>;
+  count: number;
 }
 
 type QuotaAction = "peek" | "take" | "refund" | "exhaust";
@@ -32,6 +31,7 @@ interface QuotaReply {
 interface QuotaStorage {
   get<T>(key: string): Promise<T | undefined>;
   put(key: string, value: unknown): Promise<void>;
+  deleteAll?(): Promise<void>;
 }
 
 function limit(value: string | undefined, fallback: number): number {
@@ -56,27 +56,36 @@ export class QuotaCounter {
   async fetch(request: Request): Promise<Response> {
     const { action, client, day: takenOn } = (await request.json()) as QuotaCommand;
     const day = Math.floor(Date.now() / DAY_MS);
-    const stored = await this.storage.get<DayRecord>(RECORD_KEY);
-    const record: DayRecord = stored?.day === day ? stored : { day, total: 0, clients: {} };
-    const used = record.clients[client] ?? 0;
+    const clientKey = `client:${client}`;
+    const [everyone, own] = await Promise.all([
+      this.storage.get<DayCount>(TOTAL_KEY),
+      this.storage.get<DayCount>(clientKey),
+    ]);
+    let total = everyone?.day === day ? everyone.count : 0;
+    let used = own?.day === day ? own.count : 0;
+    const before = { total, used };
 
-    const granted = used < this.perUser && record.total < this.perDay;
+    const granted = used < this.perUser && total < this.perDay;
     if (action === "take" && granted) {
-      record.clients[client] = used + 1;
-      record.total += 1;
+      used += 1;
+      total += 1;
     } else if (action === "refund" && takenOn === day && used > 0) {
-      record.clients[client] = used - 1;
-      record.total -= 1;
+      used -= 1;
+      total -= 1;
     } else if (action === "exhaust") {
-      record.total = Math.max(record.total, this.perDay);
+      total = Math.max(total, this.perDay);
     }
-    if (action !== "peek") await this.storage.put(RECORD_KEY, record);
+    // The first change of a new day drops yesterday's rows.
+    if (action !== "peek" && ((everyone && everyone.day !== day) || (own && own.day !== day))) {
+      await this.storage.deleteAll?.();
+    }
+    if (total !== before.total) await this.storage.put(TOTAL_KEY, { day, count: total });
+    if (used !== before.used) await this.storage.put(clientKey, { day, count: used });
 
-    const nowUsed = record.clients[client] ?? 0;
     const quota: PortraitQuota = {
-      used: nowUsed,
+      used,
       limit: this.perUser,
-      left: Math.max(0, Math.min(this.perUser - nowUsed, this.perDay - record.total)),
+      left: Math.max(0, Math.min(this.perUser - used, this.perDay - total)),
       resetsAt: (day + 1) * DAY_MS,
     };
     return Response.json({ granted, day, quota } satisfies QuotaReply);

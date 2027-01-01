@@ -27,11 +27,18 @@ const extraction: CharacterExtraction = {
 const fetchMock = vi.fn<typeof fetch>();
 const aiRun = vi.fn<WorkerEnv["AI"]["run"]>();
 /** The real counter over a Map, handling one request at a time as Cloudflare does. */
-function quotaNamespace(vars: Partial<WorkerEnv> = {}): WorkerEnv["QUOTA"] {
-  const data = new Map<string, unknown>();
+function quotaNamespace(
+  vars: Partial<WorkerEnv> = {},
+  data = new Map<string, unknown>(),
+  writes?: string[],
+): WorkerEnv["QUOTA"] {
   const storage = {
     get: async <T,>(key: string) => structuredClone(data.get(key)) as T | undefined,
-    put: async (key: string, value: unknown) => void data.set(key, structuredClone(value)),
+    put: async (key: string, value: unknown) => {
+      writes?.push(key);
+      data.set(key, structuredClone(value));
+    },
+    deleteAll: async () => void data.clear(),
   };
   const counter = new QuotaCounter({ storage }, vars as WorkerEnv);
   let queue: Promise<unknown> = Promise.resolve();
@@ -504,5 +511,85 @@ describe("daily portraits", () => {
   it("uses the default limits when none are set", async () => {
     const env = { ...baseEnv, QUOTA: quotaNamespace() };
     expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 10, left: 10 });
+  });
+  it("stores per-install counts separately and only writes the caller and total keys", async () => {
+    const data = new Map<string, unknown>();
+    const writes: string[] = [];
+    const env: WorkerEnv = {
+      ...baseEnv,
+      QUOTA: quotaNamespace({ PORTRAITS_PER_USER: "5", PORTRAITS_PER_DAY: "10" }, data, writes),
+    };
+    expect((await paint(env, ANA)).status).toBe(200);
+    expect(writes).toEqual(["total", `client:${ANA}`]);
+    writes.length = 0;
+
+    expect((await paint(env, BEN)).status).toBe(200);
+    expect(writes).toEqual(["total", `client:${BEN}`]);
+    expect(data.has("today")).toBe(false);
+    expect([...data.keys()].sort()).toEqual([`client:${ANA}`, `client:${BEN}`, "total"].sort());
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 1, limit: 5, left: 4 });
+    expect(await quotaOf(BEN, env)).toMatchObject({ used: 1, limit: 5, left: 4 });
+  });
+  it("clears previous day keys on rollover without leaking storage", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 0, 1, 23, 59) });
+    const data = new Map<string, unknown>();
+    const env: WorkerEnv = {
+      ...baseEnv,
+      QUOTA: quotaNamespace({ PORTRAITS_PER_USER: "5", PORTRAITS_PER_DAY: "10" }, data),
+    };
+    expect((await paint(env, ANA)).status).toBe(200);
+    expect((await paint(env, BEN)).status).toBe(200);
+    expect([...data.keys()].sort()).toEqual([`client:${ANA}`, `client:${BEN}`, "total"].sort());
+
+    const CAL = "33333333-3333-4333-8333-333333333333";
+    vi.setSystemTime(Date.UTC(2026, 0, 2, 0, 1));
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, left: 5 });
+    expect((await paint(env, CAL)).status).toBe(200);
+    expect([...data.keys()].sort()).toEqual([`client:${CAL}`, "total"].sort());
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, left: 5 });
+    expect(await quotaOf(CAL, env)).toMatchObject({ used: 1, left: 4 });
+  });
+  it("enforces the shared daily cap atomically under concurrent requests across installs", async () => {
+    const env = limited("5", "3");
+    const CAL = "33333333-3333-4333-8333-333333333333";
+    const clients = [ANA, BEN, CAL, ANA, BEN, CAL, ANA, BEN, CAL, ANA];
+    const all = await Promise.all(clients.map((client) => paint(env, client)));
+    expect(all.filter((response) => response.status === 200)).toHaveLength(3);
+    expect(all.filter((response) => response.status === 429)).toHaveLength(7);
+    expect(aiRun).toHaveBeenCalledTimes(3);
+  });
+  it("isolates refunds per install and ignores refunds from a previous UTC day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 0, 1, 23, 59) });
+    const data = new Map<string, unknown>();
+    const storage = {
+      get: async <T,>(key: string) => structuredClone(data.get(key)) as T | undefined,
+      put: async (key: string, value: unknown) => void data.set(key, structuredClone(value)),
+      deleteAll: async () => void data.clear(),
+    };
+    const counter = new QuotaCounter(
+      { storage },
+      { PORTRAITS_PER_USER: "2", PORTRAITS_PER_DAY: "10" } as WorkerEnv,
+    );
+    const call = async (body: Record<string, unknown>) =>
+      (await counter.fetch(
+        new Request("https://quota/", { method: "POST", body: JSON.stringify(body) }),
+      ).then((r) => r.json())) as { granted: boolean; day: number; quota: PortraitQuota };
+
+    const anaTake = await call({ action: "take", client: ANA });
+    await call({ action: "take", client: BEN });
+    expect((await call({ action: "refund", client: ANA, day: anaTake.day })).quota).toMatchObject({
+      used: 0,
+      left: 2,
+    });
+    expect((await call({ action: "peek", client: BEN })).quota).toMatchObject({
+      used: 1,
+      left: 1,
+    });
+
+    // Late refund arriving after UTC rollover must drop yesterday's keys and leave today's count at 0.
+    vi.setSystemTime(Date.UTC(2026, 0, 2, 0, 1));
+    const afterRollover = await call({ action: "refund", client: BEN, day: anaTake.day });
+    expect(afterRollover.quota).toMatchObject({ used: 0, left: 2 });
+    expect(data.size).toBe(0);
   });
 });
