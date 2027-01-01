@@ -305,25 +305,23 @@ async function run(
   });
 }
 
-/** Pinned references in use, with the passage each was chosen for. */
-const taken = new WeakMap<object, string>();
-
 /** Runs a new request. A pinned reference goes to the first one made after it was chosen. */
 async function runNew(input: PipelineInput, reuse: boolean): Promise<PipelineState> {
   const { pinnedReference } = getSnapshot();
   const key = passageKey(input);
-  const free = pinnedReference && (taken.get(pinnedReference) ?? key) === key;
-  if (!free) return run(input, {}, reuse);
-  taken.set(pinnedReference, key);
+  if (!pinnedReference || (pinnedReference.usedFor ?? key) !== key) return run(input, {}, reuse);
+  const { id, name } = pinnedReference;
+  patchState({ pinnedReference: { id, name, usedFor: key } });
   let done = false;
   try {
-    const state = await run(input, { referenceId: pinnedReference.id });
+    const state = await run(input, { referenceId: id });
     done = state.status === "done";
     return state;
   } finally {
     // Until it has led to a portrait it stays pinned, for the next request to use.
-    if (!done) taken.delete(pinnedReference);
-    else if (getSnapshot().pinnedReference === pinnedReference) patchState({ pinnedReference: null });
+    if (getSnapshot().pinnedReference?.usedFor === key) {
+      patchState({ pinnedReference: done ? null : { id, name } });
+    }
   }
 }
 

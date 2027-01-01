@@ -513,26 +513,29 @@ export async function saveResult(
   const existing = targetId ? await getCharacter(targetId) : undefined;
   const now = Date.now();
   const sameImage = result.savedCharacterId !== null && result.savedSeed === result.seed;
-  const previousBlobs = existing?.previousBlobs ?? [];
+  const name = edits.name.trim() || result.name;
 
-  const character: CharacterRecord = {
-    id: existing?.id ?? crypto.randomUUID(),
-    novelKey: existing?.novelKey ?? input.novelKey,
-    name: edits.name.trim() || result.name,
-    traits: edits.traits,
-    embedding: Float32Array.from(result.embedding),
-    imageBlob: dataUrlToBlob(result.imageDataUrl),
-    previousBlobs:
-      existing && !sameImage
-        ? [existing.imageBlob, ...previousBlobs].slice(0, MAX_PREVIOUS_PORTRAITS)
-        : previousBlobs,
-    sourceQuote: input.text,
-    chapter: input.chapter,
-    sourceUrl: input.url,
-    artStyle: result.artStyle,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
-  };
+  const character: CharacterRecord =
+    existing && sameImage
+      ? // Only renamed. The bookmark can have a newer portrait by now, which must stay.
+        { ...existing, name, updatedAt: now }
+      : {
+          id: existing?.id ?? crypto.randomUUID(),
+          novelKey: existing?.novelKey ?? input.novelKey,
+          name,
+          traits: edits.traits,
+          embedding: Float32Array.from(result.embedding),
+          imageBlob: dataUrlToBlob(result.imageDataUrl),
+          previousBlobs: existing
+            ? [existing.imageBlob, ...existing.previousBlobs].slice(0, MAX_PREVIOUS_PORTRAITS)
+            : [],
+          sourceQuote: input.text,
+          chapter: input.chapter,
+          sourceUrl: input.url,
+          artStyle: result.artStyle,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
   await putCharacter(character);
   await markSeen(input, "visualized", character.id);
   return {

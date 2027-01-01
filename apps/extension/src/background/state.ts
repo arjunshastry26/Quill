@@ -95,6 +95,10 @@ export const stateReady: Promise<void> = Promise.all([
   }
   snapshot.current = snapshot.current && interrupted(snapshot.current);
   snapshot.history = snapshot.history.map(interrupted);
+  if (snapshot.pinnedReference) {
+    const { id, name } = snapshot.pinnedReference;
+    snapshot.pinnedReference = { id, name };
+  }
 });
 
 export function getSnapshot(): ExtensionSnapshot {
@@ -320,7 +324,8 @@ export function startRun(state: PipelineState): void {
 
 /**
  * Updates something the reader asked for. The screen belongs to what was asked for last, so an
- * earlier run is updated in the history: its portrait waits there, and so does its failure.
+ * earlier run is updated in the history: its portrait waits there, and so does its failure. Only
+ * an empty screen takes it.
  */
 export function updateRun(
   update: PipelineState,
@@ -333,13 +338,13 @@ export function updateRun(
   asked.delete(replaced);
   if (state.status === "running") asked.add(state.runId);
   const { current, history } = snapshot;
-  if (current?.runId === replaced) {
+  if (!current || current.runId === replaced) {
     showRun(state);
     return;
   }
   const old = history.find((entry) => entry.runId === replaced);
   const others = history.filter((entry) => entry === old || entry.runId !== state.runId);
-  const here = current?.runId === state.runId ? [] : [state];
+  const here = current.runId === state.runId ? [] : [state];
   // An unsaved portrait makes room for a different run, but is not lost to it.
   if (old && old.runId !== state.runId && isUnsaved(old)) here.push(old);
   patchState({

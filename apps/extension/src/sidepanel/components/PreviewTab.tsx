@@ -225,7 +225,7 @@ export function PreviewTab(props: {
 
   return (
     <div className="space-y-3">
-      {pinnedReference && (
+      {pinnedReference && pinnedReference.usedFor === undefined && (
         <div className="panel flex items-center gap-2 border-gold">
           <p className="flex-1">
             Your next highlight will edit {pinnedReference.name}’s portrait.
@@ -345,7 +345,10 @@ export function PreviewTab(props: {
                     />
                   ) : (
                     <span
-                      aria-label={entry.result?.name ?? "Missing portrait"}
+                      aria-label={
+                        entry.result?.name ??
+                        (entry.status === "running" ? "Portrait in progress" : "Missing portrait")
+                      }
                       className="flex size-14 items-center justify-center rounded-md border border-line bg-raised text-xs text-soft"
                     >
                       ?

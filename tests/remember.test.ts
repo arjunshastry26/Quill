@@ -940,6 +940,70 @@ describe("asking for something while another portrait is being painted", () => {
     expect(current().result?.matchedName).toBe("Clara");
   });
 
+  it("does not promise a pinned reference to the next request while it is in use", async () => {
+    await highlight(CLARA);
+    await bookmark();
+    const [clara] = await characters.getAllCharacters();
+    await panel({ type: "SET_REFERENCE", characterId: clara!.id });
+    const free = () => {
+      const { pinnedReference } = state.getSnapshot();
+      return pinnedReference !== null && pinnedReference.usedFor === undefined;
+    };
+    expect(free()).toBe(true);
+    const paintings = holdPaintings();
+    const first = highlight(ETHAN);
+    await paintings.begun();
+    expect(free()).toBe(false);
+    await paintings.next(refusal("PROVIDER_LIMIT_REACHED"));
+    await first;
+    expect(free()).toBe(true);
+
+    // Chrome stops the extension while it is in use. Nothing is using it afterwards.
+    void highlight(ETHAN);
+    await paintings.begun();
+    await state.flushState();
+    await startWorker();
+    expect(free()).toBe(true);
+  });
+
+  it("keeps the newest look of a bookmark when an older portrait of it is renamed", async () => {
+    setSettings({ autoSave: true });
+    const paintings = holdPaintings();
+    const both = [highlight(ETHAN), highlight(RETURN)];
+    await paintings.begun();
+    await onScreen(RETURN, "running");
+    await panel({ type: "RESTORE_RUN", runId: state.getSnapshot().history[0]!.runId });
+    await paintings.next();
+    await paintings.next();
+    await Promise.all(both);
+    const looks = async () => {
+      const [ethan] = await characters.getAllCharacters();
+      return Promise.all([ethan!.imageBlob, ...ethan!.previousBlobs].map((blob) => blob.text()));
+    };
+    const before = await looks();
+    expect(new Set(before).size).toBe(2);
+    expect(current().input.text).toBe(ETHAN);
+    const { runId, result } = current();
+    await panel({ type: "SAVE_RESULT", runId, name: "Ethan the Grey", traits: result!.traits });
+    const [ethan] = await characters.getAllCharacters();
+    expect(ethan).toMatchObject({ name: "Ethan the Grey", sourceQuote: RETURN });
+    expect(await looks()).toEqual(before);
+  });
+
+  it("shows the awaited portrait when the one on screen is cleared away", async () => {
+    await highlight(MARCUS);
+    const { runId } = current();
+    const paintings = holdPaintings();
+    const waiting = highlight(CLARA);
+    await paintings.begun();
+    await panel({ type: "RESTORE_RUN", runId });
+    await panel({ type: "CLEAR_UNSAVED" });
+    expect(current()).toBeNull();
+    await paintings.next();
+    await waiting;
+    expect(statuses()).toEqual(["Clara done"]);
+  });
+
   it("clears the unsaved portraits, but not what is being painted or waiting", async () => {
     await highlight(MARCUS);
     const paintings = holdPaintings();
