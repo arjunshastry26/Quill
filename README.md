@@ -114,7 +114,7 @@ flowchart LR
 The extension never holds your Sarvam key. It talks to a small Cloudflare Worker that you own, and the Worker calls the models.
 
 > [!NOTE]
-> **Your library stays with you.** Bookmarks, with the address of the page they are from, portraits and settings are stored in your browser. So are the last 30 portraits you did not bookmark, with their passages, a little surrounding text and the page address, so that coming back to a page does not paint them again. They stay after you close the browser, until newer ones replace them, you press **Clear unsaved portraits** in Settings, or you remove the extension. Portraits from private windows are not kept this way. To paint a portrait, the passage and a little surrounding text go through your Worker to Sarvam. The image prompt goes to Cloudflare, along with the saved portrait if one is being edited. A random install ID goes with each request, only to count daily portraits.
+> **Your library stays with you.** Bookmarks, with the address of the page they are from, portraits and settings are stored in your browser. So are the last 30 portraits you did not bookmark, with their passages, a little surrounding text and the page address, so that coming back to a page does not paint them again. They stay after you close the browser, until newer ones replace them, you press **Clear unsaved portraits** in Settings, or you remove the extension. Portraits from private windows are not kept this way. To paint a portrait, the passage and a little surrounding text go through your Worker to Sarvam. The image prompt goes to Cloudflare, along with the saved portrait if one is being edited. A random install ID goes with each request, only to count daily portraits and text checks.
 
 ## Get started
 
@@ -185,21 +185,23 @@ npx wrangler deploy
 Then set `VITE_PROXY_URL` in `apps/extension/.env` to the deployed URL and build the extension again. People who install that build have nothing to set up.
 
 > [!IMPORTANT]
-> The daily limits cap images, not the Sarvam text checks before them. For a private build, also set a `PROXY_TOKEN` secret on the Worker and the same value as `VITE_PROXY_TOKEN`. In a public build anyone can read that token.
+> The daily limits cap what others can spend, but install IDs are not proof of a person, so someone determined can use up the whole day's allowance. For a private build, also set a `PROXY_TOKEN` secret on the Worker and the same value as `VITE_PROXY_TOKEN`. In a public build anyone can read that token.
 
 <details>
 <summary><b>Change the daily limits</b></summary>
 
 <br />
 
-The Worker counts portraits and refuses more once a limit is reached. Both limits are in `apps/worker/wrangler.jsonc`, and changing them takes another `npx wrangler deploy`:
+The Worker counts portraits and text checks, and refuses more once a limit is reached. The limits are in `apps/worker/wrangler.jsonc`, and changing them takes another `npx wrangler deploy`:
 
 | Variable | Default | Meaning |
 | --- | :-: | --- |
 | `PORTRAITS_PER_USER` | 10 | Portraits per install per day |
 | `PORTRAITS_PER_DAY` | 75 | Portraits per day for everyone together, to stay inside Cloudflare's free allowance |
+| `CHECKS_PER_USER` | 2000 | Text checks per install per day. A long chapter with Auto-Scan takes about 100 |
+| `CHECKS_PER_DAY` | 10000 | Text checks per day for everyone together, to cap the Sarvam bill |
 
-Both reset at 00:00 UTC (5:30 am in India). A portrait that fails is not counted.
+All of them reset at 00:00 UTC (5:30 am in India). A portrait that fails is not counted. Every request to Sarvam counts as one text check.
 
 </details>
 

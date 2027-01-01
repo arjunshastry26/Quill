@@ -48,6 +48,9 @@ export const TIMEOUTS_MS = { gate: 15_000, embed: 15_000, extract: 30_000, rende
 /** Used when the Worker has no PORTRAITS_PER_USER or PORTRAITS_PER_DAY variable. */
 export const DEFAULT_PORTRAITS_PER_USER = 10;
 export const DEFAULT_PORTRAITS_PER_DAY = 75;
+/** The same for CHECKS_PER_USER and CHECKS_PER_DAY. A long chapter takes about 100 checks. */
+export const DEFAULT_CHECKS_PER_USER = 2_000;
+export const DEFAULT_CHECKS_PER_DAY = 10_000;
 
 /* ---------- Pricing ---------- */
 

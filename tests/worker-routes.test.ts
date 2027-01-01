@@ -27,24 +27,33 @@ const extraction: CharacterExtraction = {
 
 const fetchMock = vi.fn<typeof fetch>();
 const aiRun = vi.fn<WorkerEnv["AI"]["run"]>();
-/** The real counter over a Map, handling one request at a time as Cloudflare does. */
+/** The real counters, each over its own Map and handling one request at a time as Cloudflare does. */
 function quotaNamespace(vars: Partial<WorkerEnv> = {}): WorkerEnv["QUOTA"] {
+  const counters = new Map<unknown, ReturnType<typeof quotaCounter>>();
+  return {
+    idFromName: (name) => name,
+    get: (name) => {
+      const counter = counters.get(name) ?? quotaCounter(vars);
+      counters.set(name, counter);
+      return counter;
+    },
+  };
+}
+function quotaCounter(vars: Partial<WorkerEnv>): ReturnType<WorkerEnv["QUOTA"]["get"]> {
   const data = new Map<string, unknown>();
   const storage = {
     get: async <T,>(key: string) => structuredClone(data.get(key)) as T | undefined,
     put: async (key: string, value: unknown) => void data.set(key, structuredClone(value)),
+    deleteAll: async () => data.clear(),
   };
   const counter = new QuotaCounter({ storage }, vars as WorkerEnv);
   let queue: Promise<unknown> = Promise.resolve();
   return {
-    idFromName: (name) => name,
-    get: () => ({
-      fetch: (url, init) => {
-        const next = queue.then(() => counter.fetch(new Request(url, init)));
-        queue = next;
-        return next;
-      },
-    }),
+    fetch: (url, init) => {
+      const next = queue.then(() => counter.fetch(new Request(url, init)));
+      queue = next;
+      return next;
+    },
   };
 }
 const baseEnv: WorkerEnv = {
@@ -590,6 +599,47 @@ describe("daily portraits", () => {
   it("uses the default limits when none are set", async () => {
     const env = { ...baseEnv, QUOTA: quotaNamespace() };
     expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 10, left: 10 });
+  });
+  describe("text checks", () => {
+    const checked = (user: string, day: string) => ({
+      ...baseEnv,
+      QUOTA: quotaNamespace({ CHECKS_PER_USER: user, CHECKS_PER_DAY: day }),
+    });
+    const bodies = {
+      "/gate": { text: "x" },
+      "/embed": { text: "x" },
+      "/extract": { passage: "x", context: "", artStyle: "ink", matchedProfiles: [] },
+    };
+    type Path = keyof typeof bodies;
+    const check = async (env: WorkerEnv, path: Path = "/gate", client = ANA) =>
+      (await errorOf(await post(`${path}?client=${client}`, bodies[path], env))).code;
+    beforeEach(() => fetchMock.mockImplementation(async () => reply({}, 400)));
+
+    it("counts every route that Sarvam bills, and then no longer calls it", async () => {
+      const env = checked("3", "10");
+      const paths = Object.keys(bodies) as Path[];
+      for (const path of paths) expect(await check(env, path)).toBe("UPSTREAM_REJECTED");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      for (const path of paths) expect(await check(env, path)).toBe("DAILY_CHECK_LIMIT_REACHED");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(await check(env, "/gate", BEN)).toBe("UPSTREAM_REJECTED");
+    });
+    it("stops everyone at the shared limit, until the next day", async () => {
+      vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2026, 0, 1, 23) });
+      const env = checked("2", "3");
+      await Promise.all([check(env), check(env), check(env, "/gate", BEN)]);
+      expect(await check(env, "/gate", BEN)).toBe("SERVICE_CHECK_LIMIT_REACHED");
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      vi.setSystemTime(Date.UTC(2026, 0, 2));
+      expect(await check(env)).toBe("UPSTREAM_REJECTED");
+    });
+    it("does not count invalid requests or touch the portraits", async () => {
+      const env = checked("1", "10");
+      expect((await post(`/gate?client=${ANA}`, { text: "" }, env)).status).toBe(400);
+      expect(await check(env)).toBe("UPSTREAM_REJECTED");
+      expect(await check(env)).toBe("DAILY_CHECK_LIMIT_REACHED");
+      expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, left: 10 });
+    });
   });
   it("times out after 5 seconds when the quota object hangs without calling upstream", async () => {
     vi.useFakeTimers();
