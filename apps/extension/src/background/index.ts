@@ -22,6 +22,7 @@ import {
   trimSeen,
 } from "../db/charvizDb";
 import {
+  forgetAll,
   forgetCharacter,
   forgetPassage,
   recallPainted,
@@ -37,6 +38,7 @@ import { candidateKey, initialState, rankCandidates, regenerate, runPipeline, sa
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import {
   addUnsaved,
+  clearUnsaved,
   dropUnsaved,
   findRun,
   findUnsaved,
@@ -447,6 +449,13 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
           codexRevision: codexRevision + 1,
           pinnedReference: pinnedReference?.id === message.characterId ? null : pinnedReference,
         });
+      });
+      return null;
+    case "CLEAR_UNSAVED":
+      // After a bookmark that was pressed first, which still needs its portrait.
+      await lanes.enqueue("save", async () => {
+        clearUnsaved();
+        await forgetAll();
       });
       return null;
   }
