@@ -23,13 +23,18 @@ export const embedRequestSchema = z.strictObject({
   prefixMode: z.enum(["similarity", "document", "query"]).default("similarity"),
 });
 
+export const MAX_TRAIT_CHARS = 500;
+
+/** Profiles saved before traits were capped are shortened, not rejected. */
+const storedTrait = z.string().transform((value) => value.slice(0, MAX_TRAIT_CHARS));
+
 const traitsShape = {
-  hair: z.string().max(500),
-  eyes: z.string().max(500),
-  outfit: z.string().max(500),
-  build: z.string().max(500),
-  accessories: z.string().max(500),
-  extra: z.string().max(500),
+  hair: storedTrait,
+  eyes: storedTrait,
+  outfit: storedTrait,
+  build: storedTrait,
+  accessories: storedTrait,
+  extra: storedTrait,
 };
 
 export const extractRequestSchema = z.strictObject({
@@ -120,7 +125,6 @@ export const chatResponseSchema = z.object({
     .array(
       z.object({
         message: z.object({ content: z.string().nullable() }),
-        finish_reason: z.string().nullish(),
       }),
     )
     .min(1),
