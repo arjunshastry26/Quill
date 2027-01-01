@@ -4,6 +4,7 @@ import { openDB } from "idb";
 import type { DBSchema, IDBPDatabase } from "idb";
 import { normalizeText, sha256Hex } from "../lib/filter";
 import { blobToDataUrl, dataUrlToBlob } from "../lib/image";
+import type { NovelOf } from "./charvizDb";
 
 /*
  * The last portraits that were painted but not bookmarked, so that coming back to a passage does
@@ -133,6 +134,28 @@ export async function recallPainted(
 export function forgetPassage(novelKey: string, text: string): Promise<void> {
   return change(async () => {
     await (await db()).delete("runs", await keyOf(novelKey, text));
+  });
+}
+
+/** Moves portraits to the novel `novelOf` gives. The newer one of the same passage stays. */
+export function movePainted(novelOf: NovelOf): Promise<void> {
+  return change(async () => {
+    const tx = (await db()).transaction("runs", "readwrite");
+    const move = async () => {
+      let cursor = await tx.store.openCursor();
+      for (; cursor; cursor = await cursor.continue()) {
+        const record = cursor.value;
+        const { input } = record.run;
+        const novelKey = novelOf(input.novelKey, input.url);
+        if (novelKey === input.novelKey) continue;
+        const key = `${novelKey}:${record.key.slice(input.novelKey.length + 1)}`;
+        const other = await tx.store.get(key);
+        await tx.store.delete(record.key);
+        if (other && other.paintedAt >= record.paintedAt) continue;
+        await tx.store.put({ ...record, key, run: { ...record.run, input: { ...input, novelKey } } });
+      }
+    };
+    await Promise.all([move(), tx.done]);
   });
 }
 

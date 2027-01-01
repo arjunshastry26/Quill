@@ -55,6 +55,12 @@ describe("keepUnchanged", () => {
     expect(result[2]).toBe(nextC);
   });
 
+  it("replaces a character whose novel was renamed", () => {
+    const old = makeCharacter("a", "Aria", "novel-1", 100);
+    const moved = makeCharacter("a", "Aria", "My Novel", 100);
+    expect(keepUnchanged([old], [moved])[0]).toBe(moved);
+  });
+
   it("handles initial null previous list", () => {
     const a = makeCharacter("a", "Aria", "novel-1", 100);
     expect(keepUnchanged(null, [a])).toEqual([a]);
