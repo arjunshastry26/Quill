@@ -1,10 +1,19 @@
 import { TRAIT_KEYS, UNSPECIFIED } from "@charviz/shared";
 import type { CharacterRecord } from "@charviz/shared";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getAllCharacters } from "../../db/charvizDb";
 import { downloadBlob } from "../../lib/download";
 import type { ExtensionState } from "../hooks/useExtensionState";
 import { BlobImage } from "./BlobImage";
+import {
+  CODEX_COLUMNS,
+  CODEX_GAP,
+  computeRowWindow,
+  filterIndexed,
+  indexCharacters,
+  keepUnchanged,
+  normalizeSearch,
+} from "./codexWindow";
 
 function knownTraits(character: CharacterRecord): [string, string][] {
   return TRAIT_KEYS.map((key): [string, string] => [key, character.traits[key].trim()]).filter(
@@ -112,42 +121,116 @@ function CharacterModal(props: {
   );
 }
 
-export function CodexTab(props: {
-  state: ExtensionState;
+const Card = memo(function Card(props: { character: CharacterRecord; onOpen(id: string): void }) {
+  const { character } = props;
+  return (
+    <li>
+      <button
+        type="button"
+        className="size-full overflow-hidden rounded-lg border border-line bg-card text-left hover:border-gold"
+        onClick={() => props.onOpen(character.id)}
+      >
+        <BlobImage blob={character.imageBlob} alt="" className="aspect-square w-full object-cover" />
+        <span className="block h-[88px] space-y-0.5 p-2">
+          <span className="block truncate font-semibold">{character.name}</span>
+          {character.chapter && (
+            <span className="block truncate text-xs text-gold">{character.chapter}</span>
+          )}
+          <span className="line-clamp-2 text-xs text-soft">
+            {knownTraits(character)
+              .map(([, value]) => value)
+              .join(", ")}
+          </span>
+        </span>
+      </button>
+    </li>
+  );
+});
+
+/** Mounts only the rows near the viewport. Every row has the same height, so padding stands in for the rest. */
+const CardGrid = memo(function CardGrid(props: {
+  characters: CharacterRecord[];
+  onOpen(id: string): void;
+}) {
+  const { characters } = props;
+  const list = useRef<HTMLUListElement>(null);
+  const [view, setView] = useState({ from: 0, to: 6, height: 0 });
+  const rows = Math.ceil(characters.length / CODEX_COLUMNS);
+  useLayoutEffect(() => {
+    const measure = () => {
+      const element = list.current;
+      if (!element) return;
+      const height = (element.querySelector("li")?.offsetHeight ?? 272) + CODEX_GAP;
+      const top = element.getBoundingClientRect().top;
+      const { from, to } = computeRowWindow(rows, top, window.innerHeight, height);
+      setView((old) =>
+        old.from === from && old.to === to && old.height === height ? old : { from, to, height },
+      );
+    };
+    measure();
+    window.addEventListener("scroll", measure, { passive: true });
+    window.addEventListener("resize", measure);
+    return () => {
+      window.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+    };
+  }, [rows]);
+  return (
+    <ul
+      ref={list}
+      className="grid grid-cols-2 gap-3"
+      style={{
+        paddingTop: view.from * view.height,
+        paddingBottom: Math.max(0, rows - view.to) * view.height,
+      }}
+    >
+      {characters.slice(view.from * CODEX_COLUMNS, view.to * CODEX_COLUMNS).map((character) => (
+        <Card key={character.id} character={character} onOpen={props.onOpen} />
+      ))}
+    </ul>
+  );
+});
+
+export const CodexTab = memo(function CodexTab(props: {
+  revision: number | undefined;
+  novelKey: string;
+  command: ExtensionState["command"];
   openId: string | null;
   onOpen(id: string | null): void;
   onUseReference(): void;
 }) {
-  const { snapshot, novelKey, command } = props.state;
+  const { revision, novelKey, command } = props;
   const [characters, setCharacters] = useState<CharacterRecord[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [chosenNovel, setChosenNovel] = useState<string | null>(null);
   const [query, setQuery] = useState("");
 
-  const revision = snapshot?.codexRevision;
   useEffect(() => {
     getAllCharacters().then(
       (all) => {
-        setCharacters(all);
+        setCharacters((old) => keepUnchanged(old, all));
         setFailed(false);
       },
       () => setFailed(true),
     );
   }, [revision]);
 
+  const novels = useMemo(
+    () =>
+      [...new Set([novelKey, ...(characters ?? []).map((entry) => entry.novelKey)])].filter(Boolean),
+    [characters, novelKey],
+  );
+  const novel = chosenNovel ?? (novelKey || novels[0] || "");
+  const searchable = useMemo(
+    () => indexCharacters(characters ?? [], novel),
+    [characters, novel],
+  );
+  const search = normalizeSearch(query);
+  const visible = useMemo(() => filterIndexed(searchable, search), [searchable, search]);
+
   if (failed) return <p role="alert">Could not open your bookmarks. Reopen this panel.</p>;
   if (!characters) return <p className="text-soft">Loading…</p>;
 
-  const novels = [...new Set([novelKey, ...characters.map((entry) => entry.novelKey)])].filter(
-    Boolean,
-  );
-  const novel = chosenNovel ?? (novelKey || novels[0] || "");
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const visible = characters.filter((character) => {
-    if (character.novelKey !== novel) return false;
-    const haystack = [character.name, ...Object.values(character.traits)].join(" ").toLowerCase();
-    return words.every((word) => haystack.includes(word));
-  });
   const open = characters.find((character) => character.id === props.openId);
 
   return (
@@ -175,39 +258,12 @@ export function CodexTab(props: {
       />
       {visible.length === 0 ? (
         <p className="panel text-center text-soft">
-          {words.length > 0
+          {search
             ? "No character matches this search."
             : "No characters saved for this novel. Visualize one and press Bookmark."}
         </p>
       ) : (
-        <ul className="grid grid-cols-2 gap-3">
-          {visible.map((character) => (
-            <li key={character.id}>
-              <button
-                type="button"
-                className="size-full overflow-hidden rounded-lg border border-line bg-card text-left hover:border-gold"
-                onClick={() => props.onOpen(character.id)}
-              >
-                <BlobImage
-                  blob={character.imageBlob}
-                  alt=""
-                  className="aspect-square w-full object-cover"
-                />
-                <span className="block space-y-0.5 p-2">
-                  <span className="block truncate font-semibold">{character.name}</span>
-                  {character.chapter && (
-                    <span className="block truncate text-xs text-gold">{character.chapter}</span>
-                  )}
-                  <span className="line-clamp-2 text-xs text-soft">
-                    {knownTraits(character)
-                      .map(([, value]) => value)
-                      .join(", ")}
-                  </span>
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
+        <CardGrid characters={visible} onOpen={props.onOpen} />
       )}
       {open && (
         <CharacterModal
@@ -227,4 +283,4 @@ export function CodexTab(props: {
       )}
     </div>
   );
-}
+});
