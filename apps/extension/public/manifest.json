@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "CharViz — Novel Character Visualizer",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Turn character descriptions in English webnovels into portraits, and keep your bookmarked characters on your device.",
   "minimum_chrome_version": "116",
   "permissions": ["sidePanel", "storage", "contextMenus", "activeTab", "scripting"],
