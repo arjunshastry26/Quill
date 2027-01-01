@@ -2,6 +2,7 @@ import type { ApiErrorBody, CharacterExtraction, PortraitQuota } from "@charviz/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkerEnv } from "../apps/worker/src/env";
 import worker, { QuotaCounter } from "../apps/worker/src/index";
+import { isBase64 } from "../apps/worker/src/render";
 
 const PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -179,6 +180,47 @@ describe("auth and routing", () => {
     expect((await worker.fetch(new Request("https://proxy.test/gate"), baseEnv)).status).toBe(405);
     expect((await post("/gate", { text: "" })).status).toBe(400);
     expect((await post("/gate", { text: "x".repeat(70_000) })).status).toBe(413);
+  });
+  it("reads a body of any stated length, and never more than the limit allows", async () => {
+    fetchMock.mockImplementation(async () => reply({}, 400));
+    const LIMIT = 64 * 1024;
+    /** Sends `size` bytes of JSON in 4 KB pieces, and reports how many bytes the Worker took. */
+    const send = async (size: number, headers: Record<string, string> = {}) => {
+      const json = new TextEncoder().encode(JSON.stringify({ text: "x" }).padEnd(size));
+      let taken = 0;
+      const body = new ReadableStream({
+        type: "bytes",
+        pull(controller) {
+          const piece = json.slice(taken, taken + 4096);
+          taken += piece.byteLength;
+          if (piece.byteLength > 0) controller.enqueue(piece);
+          if (taken >= size) controller.close();
+          if (taken >= size) controller.byobRequest?.respond(0);
+        },
+      });
+      const init = { method: "POST", headers, body, duplex: "half" };
+      const response = await worker.fetch(new Request(urlFor("/gate"), init), baseEnv);
+      return { code: (await errorOf(response)).code, taken };
+    };
+    // UPSTREAM_REJECTED is the stand-in for Sarvam answering, so the body was read and understood.
+    const wrong = ["10", "60000"].map((length) => ({ "content-length": length }));
+    for (const headers of [undefined, ...wrong]) {
+      const read = vi.spyOn(ReadableStreamBYOBReader.prototype, "read");
+      const fits = await send(LIMIT, headers);
+      expect(fits).toEqual({ code: "UPSTREAM_REJECTED", taken: LIMIT });
+      // 16 pieces arrive. The runtime gathers them, so the Worker itself runs only a few times.
+      expect(read.mock.calls.length).toBeGreaterThan(0);
+      expect(read.mock.calls.length).toBeLessThanOrEqual(3);
+      read.mockRestore();
+      const over = await send(LIMIT + 1, headers);
+      expect(over.code).toBe("PAYLOAD_TOO_LARGE");
+      const huge = await send(LIMIT * 20, headers);
+      expect(huge.code).toBe("PAYLOAD_TOO_LARGE");
+      expect(huge.taken).toBeLessThanOrEqual(LIMIT + 2 * 4096);
+    }
+    const honest = await send(LIMIT * 20, { "content-length": String(LIMIT * 20) });
+    expect(honest).toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
+    expect(honest.taken).toBeLessThanOrEqual(4096);
   });
   it("explains a missing Sarvam key", async () => {
     const response = await post("/gate", { text: "x" }, { AI: baseEnv.AI, QUOTA: baseEnv.QUOTA });
@@ -441,6 +483,29 @@ describe("POST /render", () => {
     expect((await errorOf(await postForm({ prompt: "x" }))).code).toBe("RENDER_BAD_RESPONSE");
     expect((await postForm({ prompt: "x", steps: "4" })).status).toBe(400);
     expect((await post("/render", { prompt: "x" })).status).toBe(415);
+  });
+  it("checks the whole picture without matching every character of a good one", async () => {
+    const middle = Math.floor(PNG.length / 2);
+    for (const bad of ["!", " ", "\n", "=", "-", "\u00e9"]) {
+      aiRun.mockResolvedValue({ image: PNG.slice(0, middle) + bad + PNG.slice(middle + 1) });
+      const response = await postForm({ prompt: "x" });
+      expect(response.status).toBe(502);
+      expect((await errorOf(response)).code).toBe("RENDER_BAD_RESPONSE");
+    }
+
+    const pattern = /^[A-Za-z0-9+/]+={0,2}$/;
+    const pieces = ["", "QUJD", "QUI=", "QQ==", "QR==", "A", "AB", "=", "==", "====", " ", "\n", "-"];
+    for (const a of pieces) {
+      for (const b of pieces) {
+        for (const c of pieces) expect(isBase64(a + b + c)).toBe(pattern.test(a + b + c));
+      }
+    }
+
+    const test = vi.spyOn(RegExp.prototype, "test");
+    const good = isBase64("QUJD".repeat(1000));
+    const matched = test.mock.calls.length;
+    test.mockRestore();
+    expect([good, matched]).toEqual([true, 0]);
   });
 });
 

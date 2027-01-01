@@ -63,32 +63,49 @@ function validate<T>(schema: z.ZodType<T>, value: unknown): T {
   throw new ApiError(400, "INVALID_REQUEST", `Invalid request. ${detail}`);
 }
 
-/** Reads the body, enforcing the limit even when Content-Length is absent or wrong. */
+/** `min` is a standard option the runtime supports, but its published types leave it out. */
+interface FillingReader {
+  read(
+    view: Uint8Array<ArrayBuffer>,
+    options: { min: number },
+  ): Promise<{ done: boolean; value?: Uint8Array<ArrayBuffer> }>;
+  cancel(): Promise<void>;
+}
+
+/**
+ * Reads the body, enforcing the limit even when Content-Length is absent or wrong. The runtime fills
+ * one buffer, because a plain read enters JavaScript once per 4 KB. The buffer has room for a single
+ * byte too many, so an oversized body is refused without holding more of it than that.
+ */
 async function readBody(request: Request, limit: number): Promise<Uint8Array<ArrayBuffer>> {
   const tooLarge = () =>
     new ApiError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${Math.floor(limit / 1024)} KB.`);
-  if (Number(request.headers.get("content-length") ?? 0) > limit) throw tooLarge();
-  const chunks: Uint8Array[] = [];
+  const stated = Number(request.headers.get("content-length") ?? 0);
+  if (stated > limit) throw tooLarge();
+  if (!request.body) return new Uint8Array(0);
+  const reader = request.body.getReader({ mode: "byob" }) as FillingReader;
+  let body = new Uint8Array((stated > 0 ? stated : limit) + 1);
   let size = 0;
-  const reader = request.body?.getReader();
-  while (reader) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    const chunk = value as Uint8Array;
-    size += chunk.byteLength;
+  while (true) {
+    const free = body.subarray(size);
+    const { done, value } = await reader.read(free, { min: free.byteLength });
+    if (value) {
+      // Reading hands the buffer over and returns it inside `value`.
+      body = new Uint8Array(value.buffer);
+      size += value.byteLength;
+    }
     if (size > limit) {
       await reader.cancel();
       throw tooLarge();
     }
-    chunks.push(chunk);
+    if (done) return body.subarray(0, size);
+    if (size === body.byteLength) {
+      // Longer than Content-Length said, but still within the limit.
+      const larger = new Uint8Array(limit + 1);
+      larger.set(body);
+      body = larger;
+    }
   }
-  const body = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return body;
 }
 
 async function readJson(request: Request): Promise<unknown> {
