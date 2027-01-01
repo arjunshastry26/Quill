@@ -126,6 +126,8 @@ export const DEFAULT_SETTINGS: Settings = {
 
 export const PANEL_PORT = "charviz-panel";
 export const PENDING_PREFIX = "pending:";
+/** Session storage key of one painted portrait: `charviz_portrait:<runId>:<seed>`. */
+export const PORTRAIT_PREFIX = "charviz_portrait:";
 
 export const SAMPLE_PASSAGE =
   "Just then, the attic door creaked open, and Ethan emerged, clad in a faded band t-shirt and cargo shorts, hair perpetually in a state of carefully disheveled art.";
