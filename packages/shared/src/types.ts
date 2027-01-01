@@ -299,7 +299,8 @@ export type PanelMessage =
   | { type: "TOGGLE_AUTOSCAN"; tabId: number; enabled: boolean }
   | { type: "SET_REFERENCE"; characterId: string | null }
   | { type: "CONSUME_FOCUS" }
-  | { type: "DELETE_CHARACTER"; characterId: string };
+  | { type: "DELETE_CHARACTER"; characterId: string }
+  | { type: "CLEAR_UNSAVED" };
 
 export type BackgroundToContentMessage =
   | { type: "SET_AUTOSCAN"; enabled: boolean }

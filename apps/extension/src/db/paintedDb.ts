@@ -136,6 +136,16 @@ export function forgetPassage(novelKey: string, text: string): Promise<void> {
   });
 }
 
+/** Forgets every portrait. The reader asked for this, so unlike the rest it reports a failure. */
+export async function forgetAll(): Promise<void> {
+  let done = false;
+  await change(async () => {
+    await (await db()).clear("runs");
+    done = true;
+  });
+  if (!done) throw new Error("The portraits could not be cleared. Restart Chrome and try again.");
+}
+
 /** Forgets portraits that update a character who no longer exists. */
 export function forgetCharacter(id: string): Promise<void> {
   return change(async () => {
