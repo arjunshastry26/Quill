@@ -1,8 +1,9 @@
-import { DEFAULT_SETTINGS, PANEL_PORT } from "@charviz/shared";
+import { DEFAULT_SETTINGS, PANEL_PORT, PORTRAIT_PREFIX } from "@charviz/shared";
 import type {
   ExtensionSnapshot,
   MessageReply,
   PanelMessage,
+  PipelineState,
   PortraitQuota,
   PortMessage,
   Settings,
@@ -40,15 +41,61 @@ export async function sendCommand<T>(message: PanelMessage): Promise<T> {
   return reply.value;
 }
 
+/** Portraits this panel has already loaded, by storage key. */
+const portraits = new Map<string, string>();
+
+/** Puts the portraits back into a snapshot, loading only those this panel has not seen. */
+export async function withPortraits(snapshot: ExtensionSnapshot): Promise<ExtensionSnapshot> {
+  const keyOf = (run: PipelineState | null) => {
+    const key = run?.result?.imageDataUrl;
+    return key?.startsWith(PORTRAIT_PREFIX) ? key : undefined;
+  };
+  const keys = new Set([snapshot.current, ...snapshot.history].map(keyOf));
+  const missing = [...keys].filter((key): key is string => key !== undefined && !portraits.has(key));
+  if (missing.length > 0) {
+    try {
+      const stored = await chrome.storage.session.get(missing);
+      for (const key of missing) {
+        const portrait = stored[key] as { imageDataUrl?: string } | undefined;
+        if (portrait?.imageDataUrl) portraits.set(key, portrait.imageDataUrl);
+      }
+    } catch {
+      // Missing or unreadable portrait keys fall back to null so the panel stays usable.
+    }
+  }
+  for (const key of portraits.keys()) if (!keys.has(key)) portraits.delete(key);
+  const show = <T extends PipelineState | null>(run: T): T => {
+    const key = keyOf(run);
+    if (!run?.result || !key) return run;
+    return { ...run, result: { ...run.result, imageDataUrl: portraits.get(key) ?? null } };
+  };
+  return { ...snapshot, current: show(snapshot.current), history: snapshot.history.map(show) };
+}
+
 function useSnapshot(): ExtensionSnapshot | null {
   const [snapshot, setSnapshot] = useState<ExtensionSnapshot | null>(null);
   useEffect(() => {
     let port: chrome.runtime.Port | null = null;
     let timer = 0;
     let closed = false;
+    let latest: ExtensionSnapshot | null = null;
+    let autoScan: ExtensionSnapshot["autoScan"] = {};
+    const receive = (message: PortMessage) => {
+      if (message.type === "SCAN") {
+        autoScan = message.autoScan;
+        setSnapshot((shown) => shown && { ...shown, autoScan });
+        return;
+      }
+      latest = message.snapshot;
+      autoScan = message.snapshot.autoScan;
+      withPortraits(message.snapshot)
+        // A newer snapshot may have arrived while a portrait was loading.
+        .then((next) => latest === message.snapshot && setSnapshot({ ...next, autoScan }))
+        .catch(console.error);
+    };
     const connect = () => {
       port = chrome.runtime.connect({ name: PANEL_PORT });
-      port.onMessage.addListener((message: PortMessage) => setSnapshot(message.snapshot));
+      port.onMessage.addListener(receive);
       // Chrome closes the port when it suspends the background; reconnecting wakes it.
       port.onDisconnect.addListener(() => {
         if (!closed) timer = window.setTimeout(connect, 250);

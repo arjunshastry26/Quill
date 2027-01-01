@@ -320,7 +320,7 @@ export interface ScanReply {
 
 export type MessageReply<T = null> = { ok: true; value: T } | { ok: false; error: string };
 
-export interface PortMessage {
-  type: "SNAPSHOT";
-  snapshot: ExtensionSnapshot;
-}
+/** In a snapshot, `imageDataUrl` is the portrait's session storage key. The panel loads each portrait once. */
+export type PortMessage =
+  | { type: "SNAPSHOT"; snapshot: ExtensionSnapshot }
+  | { type: "SCAN"; autoScan: ExtensionSnapshot["autoScan"] };

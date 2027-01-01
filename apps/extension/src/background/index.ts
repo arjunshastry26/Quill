@@ -27,7 +27,18 @@ import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
-import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
+import {
+  findRun,
+  findUnsaved,
+  getSnapshot,
+  patchState,
+  setAutoScan,
+  showRun,
+  stateReady,
+  subscribe,
+  withPortrait,
+} from "./state";
+import type { Change } from "./state";
 
 const MENU_ID = "charviz-visualize";
 
@@ -273,11 +284,15 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       return null;
     case "REGENERATE":
       await enqueue(async () =>
-        regenerate(requireRun(message.runId), message, await createDeps(showRun)),
+        regenerate(
+          await withPortrait(requireRun(message.runId)),
+          message,
+          await createDeps(showRun),
+        ),
       );
       return null;
     case "SAVE_RESULT":
-      await enqueue(() => save(requireRun(message.runId), message));
+      await enqueue(async () => save(await withPortrait(requireRun(message.runId)), message));
       return null;
     case "RESTORE_RUN":
       restoreRun(message.runId);
@@ -371,8 +386,14 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== PANEL_PORT) return;
-  const send = () =>
-    port.postMessage({ type: "SNAPSHOT", snapshot: getSnapshot() } satisfies PortMessage);
+  const send = (change: Change) => {
+    const snapshot = getSnapshot();
+    port.postMessage(
+      (change === "scan"
+        ? { type: "SCAN", autoScan: snapshot.autoScan }
+        : { type: "SNAPSHOT", snapshot }) satisfies PortMessage,
+    );
+  };
   let unsubscribe: () => void = () => undefined;
   let connected = true;
   port.onDisconnect.addListener(() => {
@@ -382,7 +403,7 @@ chrome.runtime.onConnect.addListener((port) => {
   void stateReady.then(() => {
     if (!connected) return;
     unsubscribe = subscribe(send);
-    send();
+    send("all");
   });
 });
 
