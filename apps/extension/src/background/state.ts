@@ -175,9 +175,17 @@ export function patchState(patch: Partial<ExtensionSnapshot>): void {
   }
   outbox = outbox
     .then(async () => {
-      if (gone.length > 0) await chrome.storage.session.remove(gone);
+      const removeGone = async () => {
+        if (gone.length > 0) await chrome.storage.session.remove(gone).catch(console.error);
+      };
       try {
-        await chrome.storage.session.set(items);
+        // The new state first: if Chrome stops us in between, a spare portrait is left, not a missing one.
+        await chrome.storage.session.set(items).catch(async (error) => {
+          if (gone.length === 0) throw error;
+          await removeGone();
+          await chrome.storage.session.set(items);
+        });
+        await removeGone();
         return scanOnly ? ("scan" as const) : ("all" as const);
       } catch (error) {
         if (!scanOnly && (await retryWithoutOldest(items))) {
@@ -189,8 +197,16 @@ export function patchState(patch: Partial<ExtensionSnapshot>): void {
     })
     // After the write, so a panel that is told about a portrait can load it.
     .then((change) => {
-      for (const listener of listeners) listener(change);
-    });
+      for (const listener of listeners) {
+        try {
+          listener(change);
+        } catch (error) {
+          console.error(error);
+        }
+      }
+    })
+    // One failure must not stop every later write.
+    .catch(console.error);
 }
 
 function isUnsaved(state: PipelineState | null): state is PipelineState {

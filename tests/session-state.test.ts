@@ -321,4 +321,55 @@ describe("light session state", () => {
     expect(hydrated.current?.result?.imageDataUrl).toBeNull();
     expect(hydrated.history[0]?.result?.imageDataUrl).toBeNull();
   });
+
+  it("keeps saving and telling panels after one listener throws", async () => {
+    const session = createMockSession();
+    const state = await loadState(session);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const unsubscribe = state.subscribe(() => {
+      throw new Error("Attempting to use a disconnected port object");
+    });
+    const healthy = vi.fn();
+    state.subscribe(healthy);
+
+    state.showRun(makeRun("a"));
+    await state.flushState();
+    expect(healthy).toHaveBeenCalledTimes(1);
+
+    unsubscribe();
+    state.showRun(makeRun("b"));
+    await state.flushState();
+    expect(healthy).toHaveBeenCalledTimes(2);
+    expect((session.data.charviz_state as ExtensionSnapshot).current?.runId).toBe("b");
+  });
+
+  it("keeps saving after a portrait cannot be removed", async () => {
+    const session = createMockSession();
+    const state = await loadState(session);
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+    state.showRun(makeRun("a", { seed: 1 }));
+    await state.flushState();
+    session.remove.mockRejectedValueOnce(new Error("remove failed"));
+    state.showRun(makeRun("a", { seed: 2 }));
+    state.showRun(makeRun("b"));
+    await state.flushState();
+    expect((session.data.charviz_state as ExtensionSnapshot).current?.runId).toBe("b");
+  });
+
+  it("stores the new state before removing the old portrait", async () => {
+    const session = createMockSession();
+    const state = await loadState(session);
+
+    state.showRun(makeRun("a", { seed: 1 }));
+    await state.flushState();
+    session.remove.mockImplementationOnce(async () => {
+      const stored = (session.data.charviz_state as ExtensionSnapshot).current?.result?.imageDataUrl;
+      expect(stored).toBe(`${PORTRAIT_PREFIX}a:2`);
+      expect(session.data).toHaveProperty([stored as string]);
+    });
+    state.showRun(makeRun("a", { seed: 2 }));
+    await state.flushState();
+    expect(session.remove).toHaveBeenCalledWith([`${PORTRAIT_PREFIX}a:1`]);
+  });
 });
