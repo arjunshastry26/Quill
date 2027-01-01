@@ -31,7 +31,8 @@ export class AutoScanner {
   private readonly visibleSince = new Map<string, number>();
   private handled = new Set<string>();
   private queue: QueuedPassage[] = [];
-  private processing = false;
+  private generation = 0;
+  private activeDrain: number | null = null;
   private scanned = 0;
   private skipped = 0;
   private readable = true;
@@ -60,6 +61,7 @@ export class AutoScanner {
 
   /** Stops watching and drops everything that has not been sent yet. */
   stop(): void {
+    this.generation += 1;
     clearInterval(this.timer);
     this.timer = 0;
     this.mutations?.disconnect();
@@ -121,23 +123,30 @@ export class AutoScanner {
   }
 
   private async drain(): Promise<void> {
-    if (this.processing) return;
-    this.processing = true;
+    const gen = this.generation;
+    if (this.activeDrain === gen) return;
+    this.activeDrain = gen;
     try {
       for (let next = this.queue.shift(); next; next = this.queue.shift()) {
+        if (gen !== this.generation) return;
         const { unit, context } = next;
         const reply = await send<ScanReply>({
           type: "AUTOSCAN_PARAGRAPH",
           passage: { text: unit.text, context, chapter: guessChapter(document) },
         });
+        // A saved portrait is still marked, even if scanning stopped while it was being made.
+        if (reply?.mark) this.mark(unit, reply.mark);
+        if (gen !== this.generation) return;
         this.scanned += 1;
         if (!reply || reply.skipped) this.skipped += 1;
-        if (reply?.mark) this.mark(unit, reply.mark);
-        if (!reply || reply.stop) this.stop();
-        else if (this.timer) this.report();
+        if (!reply || reply.stop) {
+          this.stop();
+          return;
+        }
+        if (this.timer) this.report();
       }
     } finally {
-      this.processing = false;
+      if (this.activeDrain === gen) this.activeDrain = null;
     }
   }
 

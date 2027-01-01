@@ -25,7 +25,6 @@ import { getClientId } from "../lib/clientId";
 import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
-import { recordUsage } from "../lib/usage";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
 import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
@@ -56,7 +55,6 @@ async function createDeps(publish: (state: PipelineState) => void): Promise<Pipe
     settings,
     api: createApiClient({ ...settings, clientId: await getClientId() }),
     images: { toStorageWebp, toEditJpeg },
-    recordUsage,
     publish,
   };
 }
@@ -233,9 +231,6 @@ function requireRun(runId: string): PipelineState {
 }
 
 async function toggleAutoScan(tabId: number, enabled: boolean): Promise<void> {
-  if (enabled && !(await getSettings()).proxyUrl) {
-    throw new Error("Enter your Worker proxy URL in Settings before turning on Auto-Scan.");
-  }
   const message: BackgroundToContentMessage = { type: "SET_AUTOSCAN", enabled };
   if (enabled) {
     // Switching on means "look at this page", so earlier verdicts on this novel are dropped.
@@ -273,9 +268,6 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await run(input, { bypassChecks: true, forceNew: skip?.kind === "extract" });
       return null;
     }
-    case "SIMULATE_AUTOSCAN":
-      await run({ ...requireRun(message.runId).input, mode: "auto" }, { ignoreSeen: true });
-      return null;
     case "FORCE_NEW":
       await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
       return null;
@@ -312,11 +304,6 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       });
       return null;
     }
-    case "CLEAR_SEEN":
-      return clearSeen(message.novelKey);
-    case "CODEX_CHANGED":
-      patchState({ codexRevision: getSnapshot().codexRevision + 1 });
-      return null;
   }
 }
 
