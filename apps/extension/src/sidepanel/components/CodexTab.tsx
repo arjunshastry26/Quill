@@ -1,10 +1,22 @@
 import { TRAIT_KEYS, UNSPECIFIED } from "@charviz/shared";
 import type { CharacterRecord } from "@charviz/shared";
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { getAllCharacters } from "../../db/charvizDb";
 import { downloadBlob } from "../../lib/download";
 import type { ExtensionState } from "../hooks/useExtensionState";
 import { BlobImage } from "./BlobImage";
+import {
+  CODEX_COLUMNS,
+  computeRowWindow,
+  filterIndexed,
+  followPlace,
+  indexCharacters,
+  keepUnchanged,
+  normalizeSearch,
+  rowsToMount,
+} from "./codexWindow";
+import type { ReadingPlace } from "./codexWindow";
 
 function knownTraits(character: CharacterRecord): [string, string][] {
   return TRAIT_KEYS.map((key): [string, string] => [key, character.traits[key].trim()]).filter(
@@ -112,42 +124,172 @@ function CharacterModal(props: {
   );
 }
 
-export function CodexTab(props: {
-  state: ExtensionState;
+const Card = memo(function Card(props: {
+  character: CharacterRecord;
+  position: number;
+  total: number;
+  /** Height of the rows left out above this card. */
+  space: number;
+  onOpen(id: string): void;
+  onFocus(id: string): void;
+}) {
+  const { character } = props;
+  return (
+    <li
+      aria-posinset={props.position}
+      aria-setsize={props.total}
+      style={props.space ? { marginTop: props.space } : undefined}
+    >
+      <button
+        type="button"
+        className="size-full overflow-hidden rounded-lg border border-line bg-card text-left hover:border-gold"
+        onClick={() => props.onOpen(character.id)}
+        onFocus={() => props.onFocus(character.id)}
+      >
+        <BlobImage blob={character.imageBlob} alt="" className="aspect-square w-full object-cover" />
+        <span className="block h-[5.5rem] space-y-0.5 p-2">
+          <span className="block truncate font-semibold">{character.name}</span>
+          {character.chapter && (
+            <span className="block truncate text-xs text-gold">{character.chapter}</span>
+          )}
+          <span className="line-clamp-2 text-xs text-soft">
+            {knownTraits(character)
+              .map(([, value]) => value)
+              .join(", ")}
+          </span>
+        </span>
+      </button>
+    </li>
+  );
+});
+
+function headerBottom(): number {
+  return document.querySelector("header")?.getBoundingClientRect().bottom ?? 0;
+}
+
+/** Mounts only the rows a reader can reach. Every row has the same height, so margins stand in for the rest. */
+const CardGrid = memo(function CardGrid(props: {
+  characters: CharacterRecord[];
+  onOpen(id: string): void;
+}) {
+  const { characters } = props;
+  const list = useRef<HTMLUListElement>(null);
+  const place = useRef<ReadingPlace | null>(null);
+  const [view, setView] = useState({ from: 0, to: 6, height: 0 });
+  // Kept after focus moves on: a closing dialog gives focus back to this card.
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+  const rows = Math.ceil(characters.length / CODEX_COLUMNS);
+  const firstId = characters[0]?.id;
+
+  useLayoutEffect(() => {
+    const element = list.current;
+    const card = element?.querySelector("li");
+    if (!element || !card) return;
+    const measure = () => {
+      const gap = parseFloat(getComputedStyle(element).rowGap) || 0;
+      const next = followPlace(place.current, {
+        listTop: element.getBoundingClientRect().top,
+        line: headerBottom(),
+        rowHeight: card.getBoundingClientRect().height + gap,
+        scrollY: window.scrollY,
+      });
+      place.current = next.place;
+      const height = next.place.rowHeight;
+      const { from, to } = computeRowWindow(rows, next.listTop, window.innerHeight, height);
+      setView((old) =>
+        old.from === from && old.to === to && old.height === height ? old : { from, to, height },
+      );
+    };
+    measure();
+    window.addEventListener("scroll", measure, { passive: true });
+    window.addEventListener("resize", measure);
+    // A new text size changes the cards without a resize event. Draw at once, so nothing jumps.
+    const resized = new ResizeObserver(() => flushSync(measure));
+    resized.observe(card);
+    return () => {
+      window.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+      resized.disconnect();
+    };
+  }, [rows, firstId]);
+
+  // Once the rows are drawn with their new height, scroll back to the reader's place.
+  useLayoutEffect(() => {
+    const element = list.current;
+    const { current } = place;
+    if (!element || !current || current.scrollY !== null) return;
+    if (current.rowHeight !== view.height) return; // Changed again meanwhile: another draw follows.
+    if (current.rowsPast > 0) {
+      const wanted = headerBottom() - current.rowsPast * view.height;
+      window.scrollBy(0, element.getBoundingClientRect().top - wanted);
+    }
+    place.current = { ...current, scrollY: window.scrollY };
+  }, [view]);
+
+  const focusedIndex = focusedId ? characters.findIndex(({ id }) => id === focusedId) : -1;
+  const focusedRow = focusedIndex < 0 ? null : Math.floor(focusedIndex / CODEX_COLUMNS);
+  const mounted = rowsToMount(rows, view, focusedRow);
+  return (
+    <ul ref={list} className="grid grid-cols-2 gap-3">
+      {mounted.flatMap((row, index) => {
+        const space = (row - (mounted[index - 1] ?? -1) - 1) * view.height;
+        const first = row * CODEX_COLUMNS;
+        return characters.slice(first, first + CODEX_COLUMNS).map((character, column) => (
+          <Card
+            key={character.id}
+            character={character}
+            position={first + column + 1}
+            total={characters.length}
+            space={space}
+            onOpen={props.onOpen}
+            onFocus={setFocusedId}
+          />
+        ));
+      })}
+    </ul>
+  );
+});
+
+export const CodexTab = memo(function CodexTab(props: {
+  revision: number | undefined;
+  novelKey: string;
+  command: ExtensionState["command"];
   openId: string | null;
   onOpen(id: string | null): void;
   onUseReference(): void;
 }) {
-  const { snapshot, novelKey, command } = props.state;
+  const { revision, novelKey, command } = props;
   const [characters, setCharacters] = useState<CharacterRecord[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [chosenNovel, setChosenNovel] = useState<string | null>(null);
   const [query, setQuery] = useState("");
 
-  const revision = snapshot?.codexRevision;
   useEffect(() => {
     getAllCharacters().then(
       (all) => {
-        setCharacters(all);
+        setCharacters((old) => keepUnchanged(old, all));
         setFailed(false);
       },
       () => setFailed(true),
     );
   }, [revision]);
 
+  const novels = useMemo(
+    () =>
+      [...new Set([novelKey, ...(characters ?? []).map((entry) => entry.novelKey)])].filter(Boolean),
+    [characters, novelKey],
+  );
+  const novel = chosenNovel ?? (novelKey || novels[0] || "");
+  const searchable = useMemo(
+    () => indexCharacters(characters ?? [], novel),
+    [characters, novel],
+  );
+  const search = normalizeSearch(query);
+  const visible = useMemo(() => filterIndexed(searchable, search), [searchable, search]);
+
   if (failed) return <p role="alert">Could not open your bookmarks. Reopen this panel.</p>;
   if (!characters) return <p className="text-soft">Loading…</p>;
 
-  const novels = [...new Set([novelKey, ...characters.map((entry) => entry.novelKey)])].filter(
-    Boolean,
-  );
-  const novel = chosenNovel ?? (novelKey || novels[0] || "");
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const visible = characters.filter((character) => {
-    if (character.novelKey !== novel) return false;
-    const haystack = [character.name, ...Object.values(character.traits)].join(" ").toLowerCase();
-    return words.every((word) => haystack.includes(word));
-  });
   const open = characters.find((character) => character.id === props.openId);
   // The chosen novel leaves the list with its last character, so go back to the default one.
   if (chosenNovel !== null && !novels.includes(chosenNovel)) setChosenNovel(null);
@@ -177,39 +319,12 @@ export function CodexTab(props: {
       />
       {visible.length === 0 ? (
         <p className="panel text-center text-soft">
-          {words.length > 0
+          {search
             ? "No character matches this search."
             : "No characters saved for this novel. Visualize one and press Bookmark."}
         </p>
       ) : (
-        <ul className="grid grid-cols-2 gap-3">
-          {visible.map((character) => (
-            <li key={character.id}>
-              <button
-                type="button"
-                className="size-full overflow-hidden rounded-lg border border-line bg-card text-left hover:border-gold"
-                onClick={() => props.onOpen(character.id)}
-              >
-                <BlobImage
-                  blob={character.imageBlob}
-                  alt=""
-                  className="aspect-square w-full object-cover"
-                />
-                <span className="block space-y-0.5 p-2">
-                  <span className="block truncate font-semibold">{character.name}</span>
-                  {character.chapter && (
-                    <span className="block truncate text-xs text-gold">{character.chapter}</span>
-                  )}
-                  <span className="line-clamp-2 text-xs text-soft">
-                    {knownTraits(character)
-                      .map(([, value]) => value)
-                      .join(", ")}
-                  </span>
-                </span>
-              </button>
-            </li>
-          ))}
-        </ul>
+        <CardGrid characters={visible} onOpen={props.onOpen} />
       )}
       {open && (
         <CharacterModal
@@ -229,4 +344,4 @@ export function CodexTab(props: {
       )}
     </div>
   );
-}
+});
