@@ -152,7 +152,7 @@ export const Card = memo(function Card(props: {
       >
         <BlobImage blob={character.imageBlob} alt="" className="aspect-square w-full object-cover" />
         <span className="block space-y-0.5 p-2">
-          <span className="block truncate font-semibold">{character.name}</span>
+          <span className="block min-h-[1lh] truncate font-semibold">{character.name}</span>
           {character.chapter && (
             <span className="block truncate text-xs text-gold">{character.chapter}</span>
           )}

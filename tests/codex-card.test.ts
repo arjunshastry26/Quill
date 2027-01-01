@@ -6,11 +6,11 @@ import { Card } from "../apps/extension/src/sidepanel/components/CodexTab";
 
 const unknown = "unspecified";
 
-function cardText(chapter: string, hair: string): string {
+function cardText(name: string, chapter: string, hair: string): string {
   const character: CharacterRecord = {
     id: "ethan",
     novelKey: "novel.test/tale",
-    name: "Ethan",
+    name,
     traits: { hair, eyes: unknown, outfit: unknown, build: unknown, accessories: unknown, extra: unknown },
     embedding: new Float32Array(1),
     imageBlob: new Blob(),
@@ -31,10 +31,11 @@ function cardText(chapter: string, hair: string): string {
 
 it("gives every card the same lines of text, without a height that larger letters outgrow", () => {
   // Bookmarks places far-down cards by assuming that all rows have the same height.
-  for (const chapter of ["Chapter 1", ""]) {
+  for (const [name, chapter] of [["Ethan", "Chapter 1"], ["Ethan", ""], ["", "Chapter 1"]] as const) {
     for (const hair of ["silver", unknown]) {
-      const html = cardText(chapter, hair);
-      const oneLine = html.match(/truncate|h-\[1lh\]/g)?.length;
+      const html = cardText(name, chapter, hair);
+      expect(html).toContain("min-h-[1lh] truncate");
+      const oneLine = html.match(/truncate|block h-\[1lh\]/g)?.length;
       const twoLines = html.match(/line-clamp-2 min-h-\[2lh\]/g)?.length;
       expect([oneLine, twoLines]).toEqual([2, 1]);
       expect(html).not.toMatch(/h-\[[\d.]+(rem|px)\]/);

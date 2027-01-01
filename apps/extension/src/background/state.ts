@@ -1,5 +1,10 @@
 import { PORTRAIT_PREFIX } from "@charviz/shared";
-import type { AutoScanStats, ExtensionSnapshot, PipelineState } from "@charviz/shared";
+import type {
+  AutoScanStats,
+  ExtensionSnapshot,
+  PipelineInput,
+  PipelineState,
+} from "@charviz/shared";
 
 const STATE_KEY = "charviz_state";
 const SCAN_KEY = "charviz_scan";
@@ -219,12 +224,25 @@ export function findRun(runId: string): PipelineState | undefined {
   return current?.runId === runId ? current : history.find((entry) => entry.runId === runId);
 }
 
+/**
+ * Whether two passages with the same words are one place in the novel: at the same address, or with
+ * the same text around them. Otherwise they can be about different people.
+ */
+export function samePlace(a: PipelineInput, b: PipelineInput): boolean {
+  return a.url === b.url || (a.context !== "" && a.context === b.context);
+}
+
 /** Finds an unsaved portrait that was already painted for this passage. */
-export function findUnsaved(novelKey: string, text: string): PipelineState | undefined {
+export function findUnsaved(input: PipelineInput, text: string): PipelineState | undefined {
   const { current, history } = snapshot;
   return [current, ...history]
     .filter(isUnsaved)
-    .find(({ input }) => input.novelKey === novelKey && input.text === text);
+    .find(
+      (run) =>
+        run.input.novelKey === input.novelKey &&
+        run.input.text === text &&
+        samePlace(run.input, input),
+    );
 }
 
 /** Shows a run in the panel. An unsaved portrait that it replaces moves to the history. */
