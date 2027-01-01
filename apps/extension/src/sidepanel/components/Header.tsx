@@ -8,6 +8,7 @@ export type TabName = (typeof TABS)[number];
 
 function NovelKeyEditor({ url, novelKey }: { url: string; novelKey: string }) {
   const [draft, setDraft] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
 
   if (draft === null) {
     return (
@@ -24,26 +25,37 @@ function NovelKeyEditor({ url, novelKey }: { url: string; novelKey: string }) {
   }
   return (
     <form
-      className="flex min-w-0 flex-1 gap-1"
+      className="flex min-w-0 flex-1 flex-wrap gap-1"
       onSubmit={(event) => {
         event.preventDefault();
-        void setNovelOverride(url, draft).then(() => setDraft(null));
+        setFailed(false);
+        setNovelOverride(url, draft).then(
+          () => setDraft(null),
+          () => setFailed(true),
+        );
       }}
     >
       <input
         autoFocus
         aria-label="Novel name"
-        className="field"
+        className="field min-w-0 flex-1"
         value={draft}
         placeholder="Leave empty to detect it"
         onChange={(event) => setDraft(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Escape") setDraft(null);
+          if (event.key !== "Escape") return;
+          setDraft(null);
+          setFailed(false);
         }}
       />
       <button type="submit" className="btn">
         Save
       </button>
+      {failed && (
+        <p role="alert" className="w-full text-danger">
+          Could not save the name. Try again.
+        </p>
+      )}
     </form>
   );
 }

@@ -22,6 +22,13 @@ const STYLES = `
   button:focus-visible { outline: 2px solid #e7b35a; outline-offset: 2px; }
 `;
 
+/** Checks the node itself, since the block around it can lie outside the editable part. */
+function isEditable(node: Node | null): boolean {
+  const element = node instanceof Element ? node : node?.parentElement;
+  if (!element) return false;
+  return (element as HTMLElement).isContentEditable || element.closest("input, textarea") !== null;
+}
+
 /** The selected text with its context, or null when it is unsuitable. */
 export function readSelection(): PassagePayload | null {
   const selection = document.getSelection();
@@ -50,8 +57,7 @@ export function mountPill(onVisualize: (passage: PassagePayload) => void): () =>
   };
   const refresh = () => {
     const selection = document.getSelection();
-    const anchor = closestBlock(selection?.anchorNode ?? null);
-    passage = anchor?.closest("input, textarea, [contenteditable='true']") ? null : readSelection();
+    passage = isEditable(selection?.anchorNode ?? null) ? null : readSelection();
     const rects = passage ? selection?.getRangeAt(0).getClientRects() : undefined;
     const last = rects?.[rects.length - 1];
     if (!passage || !last) {

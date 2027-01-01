@@ -695,6 +695,21 @@ describe("daily portraits", () => {
     await finish();
     expect(await quotaOf(ANA, env)).toMatchObject({ used: 0 });
   });
+  it("reports why the painting failed when the refund fails", async () => {
+    aiRun.mockRejectedValue(new Error("3030: Your output has been flagged."));
+    const counter = baseEnv.QUOTA.get("portraits");
+    const quota: WorkerEnv["QUOTA"] = {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: async (url, init) => {
+          if (String(init?.body).includes("refund")) throw new Error("storage is down");
+          return counter.fetch(url, init);
+        },
+      }),
+    };
+    const response = await paint({ ...baseEnv, QUOTA: quota }, ANA);
+    expect(await errorOf(response)).toMatchObject({ code: "CONTENT_FLAGGED", retryable: false });
+  });
   it("still uses up everyone's portraits when the refund is slow", async () => {
     aiRun.mockRejectedValue(
       new Error("4006: you have used up your daily free allocation of 10,000 neurons"),
