@@ -1,6 +1,7 @@
 import { PANEL_PORT, PENDING_PREFIX } from "@charviz/shared";
 import type {
   BackgroundToContentMessage,
+  CharacterRecord,
   CharacterTraits,
   ContentMessage,
   ContentReadyReply,
@@ -81,26 +82,36 @@ function markParagraph(state: PipelineState, characterId: string, name: string):
 
 const pageOf = (url: string) => url.split("#")[0];
 
+/** Whether a portrait would still be matched against the same saved characters, unchanged. */
+function sameCandidates(
+  { input, result }: PipelineState,
+  characters: CharacterRecord[],
+  matchThreshold: number,
+): boolean {
+  if (result?.candidates === undefined) return false;
+  const embedding = Float32Array.from(result.embedding);
+  const ranked = rankCandidates(input.text, embedding, characters, matchThreshold);
+  return candidateKey(ranked) === result.candidates;
+}
+
 /**
- * The portrait this highlight would lead to, if it is already painted: same page, art style and
- * saved characters to match. The same words elsewhere in a novel can describe someone else.
+ * The portrait this highlight would lead to, if it is already painted: same page, surrounding text,
+ * art style and saved characters to match. The same words elsewhere can describe someone else.
  */
 async function recallForReader(
   input: PipelineInput,
   loading: Promise<PipelineDeps>,
 ): Promise<PipelineState | undefined> {
   const painted = await recallPainted(input.novelKey, input.text);
-  const result = painted?.result;
-  if (!painted || result?.candidates === undefined) return undefined;
+  if (!painted?.result) return undefined;
   const { artStyle, matchSimThreshold } = (await loading).settings;
-  if (result.artStyle !== artStyle || pageOf(painted.input.url) !== pageOf(input.url)) {
-    return undefined;
-  }
-  const { text } = painted.input;
+  if (painted.result.artStyle !== artStyle) return undefined;
+  if (pageOf(painted.input.url) !== pageOf(input.url)) return undefined;
+  if (painted.input.context !== input.context) return undefined;
   const characters = await getCharactersByNovel(input.novelKey);
-  const embedding = Float32Array.from(result.embedding);
-  const key = candidateKey(rankCandidates(text, embedding, characters, matchSimThreshold));
-  return key === result.candidates ? asAskedNow(painted, input) : undefined;
+  return sameCandidates(painted, characters, matchSimThreshold)
+    ? asAskedNow(painted, input)
+    : undefined;
 }
 
 /** A portrait Auto-Scan may show again. Bookmarked passages keep their own mark instead. */
@@ -108,8 +119,14 @@ async function recallForScan(input: PipelineInput): Promise<PipelineState | unde
   const painted = await recallPainted(input.novelKey, input.text);
   if (!painted?.result) return undefined;
   const { artStyle, matchedCharacterId } = painted.result;
-  if (artStyle !== (await getSettings()).artStyle) return undefined;
+  const settings = await getSettings();
+  if (artStyle !== settings.artStyle) return undefined;
+  if (pageOf(painted.input.url) !== pageOf(input.url)) return undefined;
   const characters = await getCharactersByNovel(input.novelKey);
+  // It will be bookmarked without asking, so it must not add someone a second time.
+  if (settings.autoSave && !sameCandidates(painted, characters, settings.matchSimThreshold)) {
+    return undefined;
+  }
   const bookmarked = characters.some(({ sourceQuote }) => sourceQuote === painted.input.text);
   const gone = matchedCharacterId && !characters.some(({ id }) => id === matchedCharacterId);
   return bookmarked || gone ? undefined : asAskedNow(painted, input);
@@ -208,6 +225,10 @@ async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
       return painted;
     }
     const recalled = await recallForScan(input).catch(() => undefined);
+    if (recalled?.result && (await getSettings()).autoSave) {
+      const full = await withPortrait(recalled);
+      return save(async () => full, recalled.result, startedAt);
+    }
     if (recalled) {
       if (!lanes.isReaderActive()) showRun(recalled);
       else if (!findRun(recalled.runId)) addUnsaved(recalled);
@@ -372,7 +393,8 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
   await stateReady;
   switch (message.type) {
     case "RUN_TEXT":
-      await runManual(message.input);
+      // The sample is how readers check that the Worker answers, so it always paints.
+      await run(message.input, { referenceId: getSnapshot().pinnedReference?.id ?? null });
       return null;
     case "VISUALIZE_ANYWAY": {
       const { input, skip } = requireRun(message.runId);

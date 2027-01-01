@@ -1,6 +1,7 @@
 import { IDBFactory } from "fake-indexeddb";
 import "fake-indexeddb/auto";
-import { RECIPE_VERSION } from "@charviz/shared";
+import * as shared from "@charviz/shared";
+import { RECIPE_VERSION, SAMPLE_PASSAGE } from "@charviz/shared";
 import type {
   CharacterExtraction,
   ContentMessage,
@@ -21,6 +22,7 @@ type Listener = (message: unknown, sender: object, reply: (value: unknown) => vo
 const PAGE = "https://novel.test/tale/chapter-1";
 const ETHAN = "Ethan stepped into the light, silver hair loose over the collar of a dark leather jacket.";
 const CLARA = "Clara stood by the window, copper hair braided over the shoulder of a blue silk robe.";
+const HE = "He had long silver hair and a worn black leather coat.";
 const PLAIN = "The old house settled around them while rain tapped softly against the narrow windows.";
 
 let local: Record<string, unknown>;
@@ -91,7 +93,9 @@ async function fakeFetch(url: string | URL | Request, init?: RequestInit): Promi
       usage: { prompt_tokens: 1, total_tokens: 1 },
     });
   }
-  const name = String(body.passage).split(" ")[0] as string;
+  // "He" is whoever the surrounding text is about.
+  const about = String(body.passage).startsWith("He ") ? body.context : body.passage;
+  const name = String(about).split(" ")[0] as string;
   const match = body.forceNew
     ? undefined
     : body.matchedProfiles.find((profile: { name: string }) => profile.name === name);
@@ -163,10 +167,16 @@ async function post<T>(message: ContentMessage | PanelMessage, sender: object): 
 const panel = (message: PanelMessage) =>
   post<null>(message, { url: "chrome-extension://quill/sidepanel.html" });
 const passage = (text: string) => ({ text, context: "", chapter: "Chapter 1" });
-const highlight = (text: string, tabId = 1) =>
-  post<null>({ type: "VISUALIZE_SELECTION", passage: passage(text) }, { tab: tabs[tabId] });
-const scan = (text: string, tabId = 1) =>
-  post<ScanReply>({ type: "AUTOSCAN_PARAGRAPH", passage: passage(text) }, { tab: tabs[tabId] });
+const highlight = (text: string, tabId = 1, context = "") =>
+  post<null>(
+    { type: "VISUALIZE_SELECTION", passage: { ...passage(text), context } },
+    { tab: tabs[tabId] },
+  );
+const scan = (text: string, tabId = 1, context = "") =>
+  post<ScanReply>(
+    { type: "AUTOSCAN_PARAGRAPH", passage: { ...passage(text), context } },
+    { tab: tabs[tabId] },
+  );
 const switchOn = (tabId = 1) => panel({ type: "TOGGLE_AUTOSCAN", tabId, enabled: true });
 
 const current = () => state.getSnapshot().current as PipelineState;
@@ -225,6 +235,34 @@ describe("highlighting a passage again", () => {
     expect(await paidFor(() => highlight(`  ${ETHAN}\n`, 7))).toEqual(NOTHING);
     expect(await portrait()).toBe(first);
     expect(current().input).toMatchObject({ tabId: 7, text: ETHAN, mode: "manual" });
+  });
+
+  it("paints again when the same words are about someone else on that page", async () => {
+    await highlight(HE, 1, "Ethan walked in.");
+    expect(current().result?.name).toBe("Ethan");
+    expect(await paidFor(() => highlight(HE, 1, "Marcus walked in."))).toEqual(HIGHLIGHT);
+    expect(current().result?.name).toBe("Marcus");
+    expect(await paidFor(() => highlight(HE, 1, "Marcus walked in."))).toEqual(NOTHING);
+  });
+
+  it("always asks the Worker for the sample, which readers use to test the connection", async () => {
+    const sample = {
+      type: "RUN_TEXT",
+      input: {
+        text: SAMPLE_PASSAGE,
+        context: "",
+        chapter: "Sample",
+        url: "",
+        novelKey: "charviz-sample",
+        mode: "manual",
+      },
+    } as const;
+    await panel(sample);
+    expect(current().status).toBe("done");
+    await restartBrowser();
+    offline = true;
+    await panel(sample);
+    expect(current().status).toBe("error");
   });
 
   it("pays once when the same passage is asked for twice in a row, or from two tabs", async () => {
@@ -355,6 +393,30 @@ describe("switching Auto-Scan on again", () => {
     expect(await paidFor(() => scan(CLARA))).toEqual(NOTHING);
   });
 
+  it("paints when another chapter has the same words", async () => {
+    await switchOn();
+    expect((await scan(HE, 1, "Ethan walked in.")).mark?.name).toBe("Ethan");
+    await restartBrowser();
+    tabs[1]!.url = "https://novel.test/tale/chapter-9";
+    await switchOn();
+    expect((await scan(HE, 1, "Marcus walked in.")).mark?.name).toBe("Marcus");
+  });
+
+  it("bookmarks what it finds once that setting is on, without adding anyone twice", async () => {
+    const change = "Ethan came back with his hair cut short, in a patched green tunic.";
+    await switchOn();
+    await scan(ETHAN);
+    await scan(change);
+    await restartBrowser();
+    setSettings({ autoSave: true });
+    await switchOn();
+    expect(await paidFor(() => scan(ETHAN))).toEqual(NOTHING);
+    expect(await characters.getAllCharacters()).toHaveLength(1);
+    // Ethan is known now, so the other portrait would be a second Ethan.
+    expect(await paidFor(() => scan(change))).toEqual(SCAN);
+    expect(await characters.getAllCharacters()).toHaveLength(1);
+  });
+
   it("paints in the new art style", async () => {
     await switchOn();
     await scan(ETHAN);
@@ -444,6 +506,19 @@ describe("switching Auto-Scan on again", () => {
 });
 
 describe("the store of remembered portraits", () => {
+  it("has a new version whenever what portraits are made with changes", async () => {
+    const { prismNoulMin, prismChoiceMin, prismRichnessMin, matchSimThreshold } =
+      shared.DEFAULT_SETTINGS;
+    const recipe = JSON.stringify([
+      [shared.PRISM_MODEL, shared.EMBEDDING_MODEL, shared.CHAT_MODEL, shared.RENDER_MODEL],
+      [prismNoulMin, prismChoiceMin, prismRichnessMin, matchSimThreshold],
+      [shared.PRISM_QUESTIONS, shared.EXTRACTION_SYSTEM_PROMPT, shared.EXTRACTION_JSON_SCHEMA],
+      [shared.ART_STYLES, shared.EMBED_PREFIXES],
+    ]);
+    // Changed? Raise RECIPE_VERSION, then put the new values here.
+    expect([RECIPE_VERSION, (await sha(recipe)).slice(0, 12)]).toEqual([1, "a1f3a9c3ade6"]);
+  });
+
   it("keeps the last 30 and drops the oldest", async () => {
     await highlight(ETHAN);
     const run = { ...current(), result: (await state.withPortrait(current())).result };
