@@ -258,7 +258,10 @@ export interface AutoScanStats {
 
 export interface ExtensionSnapshot {
   current: PipelineState | null;
-  /** Completed but unsaved runs that were replaced by a newer one, newest first. */
+  /**
+   * Runs that were replaced by a newer one, newest first: unsaved portraits, and what the reader
+   * asked for that is not finished or has failed.
+   */
   history: PipelineState[];
   pinnedReference: { id: string; name: string } | null;
   autoScan: Record<string, AutoScanStats>;

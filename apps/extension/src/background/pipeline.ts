@@ -51,6 +51,8 @@ export interface PipelineDeps {
 }
 
 export interface RunOptions {
+  /** The run that is already on screen for this request. */
+  runId?: string;
   /** Skips the local filter, seen cache, Prism gate and duplicate check. */
   bypassChecks?: boolean;
   /** Ignores matching characters and requires a new one. */
@@ -117,9 +119,12 @@ class Run {
   }
 }
 
-export function initialState(input: PipelineInput): PipelineState {
+export function initialState(
+  input: PipelineInput,
+  runId: string = crypto.randomUUID(),
+): PipelineState {
   return {
-    runId: crypto.randomUUID(),
+    runId,
     status: "running",
     steps: {
       filter: "pending",
@@ -442,7 +447,8 @@ export async function runPipeline(
   options: RunOptions,
   deps: PipelineDeps,
 ): Promise<PipelineState> {
-  const run = new Run(initialState({ ...rawInput, text: normalizeText(rawInput.text) }), deps);
+  const input = { ...rawInput, text: normalizeText(rawInput.text) };
+  const run = new Run(initialState(input, options.runId), deps);
   try {
     await checkPassage(run, options);
     await runGate(run, deps, options);

@@ -34,6 +34,8 @@ let snapshot: ExtensionSnapshot = EMPTY;
 const portraits = new Map<string, Portrait>();
 /** Portrait keys that exist in session storage. */
 let stored = new Set<string>();
+/** Unfinished runs the reader asked for, running or waiting. Auto-Scan's are not among them. */
+const asked = new Set<string>();
 const listeners = new Set<(change: Change) => void>();
 
 function portraitKeys({ current, history }: ExtensionSnapshot): Set<string> {
@@ -51,10 +53,25 @@ async function listSessionKeys(): Promise<string[]> {
   return Object.keys(await chrome.storage.session.get(null));
 }
 
+/** What an unfinished run is once Chrome has stopped the service worker: it cannot be resumed. */
+function interrupted(run: PipelineState): PipelineState {
+  if (run.status !== "running") return run;
+  return {
+    ...run,
+    status: "error",
+    error: {
+      message: "Chrome stopped the extension during this run. Try again.",
+      code: "INTERRUPTED",
+      retryable: true,
+      step: "render",
+    },
+  };
+}
+
 /**
- * Restores state after Chrome restarts the service worker. A run that was still active
- * cannot be resumed, so it is reported as interrupted. Also removes orphaned portrait keys
- * that no run in the restored snapshot references.
+ * Restores state after Chrome restarts the service worker. Runs that were still active are
+ * reported as interrupted. Also removes orphaned portrait keys that no run in the restored
+ * snapshot references.
  */
 export const stateReady: Promise<void> = Promise.all([
   chrome.storage.session.get([STATE_KEY, SCAN_KEY]),
@@ -76,19 +93,8 @@ export const stateReady: Promise<void> = Promise.all([
   } else {
     stored = used;
   }
-  const { current } = snapshot;
-  if (current?.status === "running") {
-    snapshot.current = {
-      ...current,
-      status: "error",
-      error: {
-        message: "Chrome stopped the extension during this run. Try again.",
-        code: "INTERRUPTED",
-        retryable: true,
-        step: "render",
-      },
-    };
-  }
+  snapshot.current = snapshot.current && interrupted(snapshot.current);
+  snapshot.history = snapshot.history.map(interrupted);
 });
 
 export function getSnapshot(): ExtensionSnapshot {
@@ -149,6 +155,12 @@ export function checkScanOff(): void {
   outbox = outbox.then(() => storeScanOff(snapshot.autoScan)).catch(console.error);
 }
 
+/** What is stored is only read after a restart, and then nothing in the history is running any more. */
+function toStore(): Omit<ExtensionSnapshot, "autoScan"> {
+  const { autoScan: _, ...rest } = snapshot;
+  return { ...rest, history: rest.history.map(interrupted) };
+}
+
 /** Over quota: drop oldest unsaved portraits from history until the write succeeds. */
 async function retryWithoutOldest(items: Record<string, unknown>): Promise<boolean> {
   while (snapshot.history.length > 0) {
@@ -163,8 +175,7 @@ async function retryWithoutOldest(items: Record<string, unknown>): Promise<boole
       delete items[oldKey];
       toRemove.push(oldKey);
     }
-    const { autoScan: _, ...rest } = snapshot;
-    items[STATE_KEY] = rest;
+    items[STATE_KEY] = toStore();
     if (toRemove.length > 0) {
       await chrome.storage.session.remove(toRemove).catch(() => undefined);
     }
@@ -186,8 +197,7 @@ export function patchState(patch: Partial<ExtensionSnapshot>): void {
   if (!scanOnly) {
     snapshot.current = lighten(snapshot.current, items);
     snapshot.history = snapshot.history.map((run) => lighten(run, items) as PipelineState);
-    const { autoScan: _, ...rest } = snapshot;
-    items[STATE_KEY] = rest;
+    items[STATE_KEY] = toStore();
   }
   if (patch.autoScan !== undefined) items[SCAN_KEY] = patch.autoScan;
 
@@ -266,7 +276,25 @@ export function findUnsaved(input: PipelineInput, text: string): PipelineState |
     );
 }
 
-/** Shows a run in the panel. An unsaved portrait that it replaces moves to the history. */
+/** Finds an unfinished run the reader asked for. */
+export function findAsked(matches: (run: PipelineState) => boolean): PipelineState | undefined {
+  const { current, history } = snapshot;
+  return [current, ...history]
+    .filter((run) => run !== null)
+    .find((run) => asked.has(run.runId) && matches(run));
+}
+
+/** Keeps the newest. A run without a new portrait never takes the place of one that has. */
+function keepNewest(runs: PipelineState[]): PipelineState[] {
+  let portraits = MAX_HISTORY;
+  let others = MAX_HISTORY;
+  return runs.filter((run) => (isUnsaved(run) ? portraits-- : others--) > 0);
+}
+
+/**
+ * Shows a run in the panel. What it replaces moves to the history if it is an unsaved portrait, or
+ * something the reader asked for that is not finished.
+ */
 export function showRun(state: PipelineState): void {
   const { current, history } = snapshot;
   if (current?.runId === state.runId) {
@@ -274,16 +302,70 @@ export function showRun(state: PipelineState): void {
     return;
   }
   const remaining = history.filter((entry) => entry.runId !== state.runId);
+  const stays = current !== null && (asked.has(current.runId) || isUnsaved(current));
+  patchState({ current: state, history: keepNewest(stays ? [current, ...remaining] : remaining) });
+}
+
+/** Shows at once what the reader asks for, even if it has to wait for its turn. */
+export function startRun(state: PipelineState): void {
+  asked.add(state.runId);
+  const { text, context, url } = state.input;
+  // Asking again settles an earlier failure on this passage.
+  const settled = ({ input, status }: PipelineState) =>
+    status !== "running" && input.text === text && input.context === context && input.url === url;
+  const history = snapshot.history.filter((run) => !settled(run) || isUnsaved(run));
+  snapshot = { ...snapshot, history };
+  showRun(state);
+}
+
+/**
+ * Updates something the reader asked for. The screen belongs to what was asked for last, so an
+ * earlier run is updated in the history: its portrait waits there, and so does its failure.
+ */
+export function updateRun(
+  update: PipelineState,
+  /** The run it takes the place of, such as a request that turned out to be painted already. */
+  replaced = update.runId,
+): void {
+  // The novel may have been renamed since the run started, and what is shown has the new name.
+  const { novelKey } = findRun(update.runId)?.input ?? update.input;
+  const state = { ...update, input: { ...update.input, novelKey } };
+  asked.delete(replaced);
+  if (state.status === "running") asked.add(state.runId);
+  const { current, history } = snapshot;
+  if (current?.runId === replaced) {
+    showRun(state);
+    return;
+  }
+  const old = history.find((entry) => entry.runId === replaced);
+  const others = history.filter((entry) => entry === old || entry.runId !== state.runId);
+  const here = current?.runId === state.runId ? [] : [state];
+  // An unsaved portrait makes room for a different run, but is not lost to it.
+  if (old && old.runId !== state.runId && isUnsaved(old)) here.push(old);
   patchState({
-    current: state,
-    history: (isUnsaved(current) ? [current, ...remaining] : remaining).slice(0, MAX_HISTORY),
+    history: keepNewest(
+      old ? others.flatMap((entry) => (entry === old ? here : [entry])) : [...here, ...others],
+    ),
+  });
+}
+
+/** Ends a run that broke off without a result, so that it does not look busy for ever. */
+export function failRun(runId: string, error: unknown): void {
+  const run = asked.has(runId) ? findRun(runId) : undefined;
+  asked.delete(runId);
+  if (!run) return;
+  const message = error instanceof Error ? error.message : String(error);
+  updateRun({
+    ...run,
+    status: "error",
+    error: { message, code: "PIPELINE_FAILED", retryable: true, step: "render" },
   });
 }
 
 /** Adds a finished portrait to the unsaved ones without replacing what is on screen. */
 export function addUnsaved(state: PipelineState): void {
   const remaining = snapshot.history.filter((entry) => entry.runId !== state.runId);
-  patchState({ history: [state, ...remaining].slice(0, MAX_HISTORY) });
+  patchState({ history: keepNewest([state, ...remaining]) });
 }
 
 /** Removes a run from the unsaved ones, once it has been saved. */
@@ -291,11 +373,14 @@ export function dropUnsaved(runId: string): void {
   patchState({ history: snapshot.history.filter((entry) => entry.runId !== runId) });
 }
 
-/** Removes every unsaved portrait, except one that is being painted right now. */
+/** Removes every unsaved portrait, except those that are being painted or waiting for it. */
 export function clearUnsaved(): void {
-  const { current } = snapshot;
+  const { current, history } = snapshot;
   const keep = !isUnsaved(current) || current.status === "running";
-  patchState({ current: keep ? current : null, history: [] });
+  patchState({
+    current: keep ? current : null,
+    history: history.filter((run) => run.status === "running"),
+  });
 }
 
 export function setAutoScan(tabId: number, stats: AutoScanStats | null): void {
