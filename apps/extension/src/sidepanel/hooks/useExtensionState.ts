@@ -12,7 +12,7 @@ import { useCallback, useEffect, useState } from "react";
 import { createApiClient } from "../../lib/apiClient";
 import { getClientId } from "../../lib/clientId";
 import { resolveNovelKey } from "../../lib/filter";
-import { getSettings, updateSettings } from "../../lib/settings";
+import { SETTINGS_KEY, getSettings, updateSettings } from "../../lib/settings";
 
 export interface ActiveTab {
   id: number;
@@ -115,9 +115,12 @@ function useSettings(): Settings {
   const [settings, setSettings] = useState(DEFAULT_SETTINGS);
   useEffect(() => {
     const refresh = () => void getSettings().then(setSettings).catch(console.error);
+    const onChanged = (changes: Record<string, unknown>) => {
+      if (SETTINGS_KEY in changes) refresh();
+    };
     refresh();
-    chrome.storage.local.onChanged.addListener(refresh);
-    return () => chrome.storage.local.onChanged.removeListener(refresh);
+    chrome.storage.local.onChanged.addListener(onChanged);
+    return () => chrome.storage.local.onChanged.removeListener(onChanged);
   }, []);
   return settings;
 }
@@ -163,7 +166,10 @@ function useActiveTab(): ActiveTab | null {
         .query({ active: true, currentWindow: true })
         .then(([active]) => {
           const isWeb = /^https?:/.test(active?.url ?? "");
-          setTab(active?.id !== undefined && isWeb ? { id: active.id, url: active.url ?? "" } : null);
+          const next =
+            active?.id !== undefined && isWeb ? { id: active.id, url: active.url ?? "" } : null;
+          // The same page keeps the same object, so events from other tabs do not re-render the panel.
+          setTab((old) => (old && next && old.id === next.id && old.url === next.url ? old : next));
         })
         .catch(console.error);
     };

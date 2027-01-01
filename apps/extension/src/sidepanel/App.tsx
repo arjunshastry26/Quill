@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { CodexTab } from "./components/CodexTab";
 import { Header } from "./components/Header";
 import type { TabName } from "./components/Header";
@@ -33,6 +33,7 @@ export function App() {
     if (current.input.mode === "manual" && !focusId) setActiveTab("Preview");
   }, [current, focusId]);
 
+  const showPreview = useCallback(() => setActiveTab("Preview"), []);
   const openCharacter = (id: string) => {
     setOpenCharacterId(id);
     setActiveTab("Codex");
@@ -58,10 +59,12 @@ export function App() {
         )}
         {activeTab === "Codex" && (
           <CodexTab
-            state={state}
+            revision={snapshot?.codexRevision}
+            novelKey={state.novelKey}
+            command={command}
             openId={openCharacterId}
             onOpen={setOpenCharacterId}
-            onUseReference={() => setActiveTab("Preview")}
+            onUseReference={showPreview}
           />
         )}
         {activeTab === "Settings" && <SettingsTab state={state} />}
