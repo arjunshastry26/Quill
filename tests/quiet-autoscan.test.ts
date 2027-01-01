@@ -343,6 +343,19 @@ it("re-reads a page that does not change every 30 seconds, and a changing one as
   expect(page.reads).toBe(2);
 });
 
+it("reads again at once when text was replaced where the page does not report it", async () => {
+  page.units = chapter(20);
+  page.hasHiddenParts = true;
+  scanner.start();
+  await wait(1_200);
+  page.reads = 0;
+  const replaced = page.units[7] as { pieces: { node: { isConnected: boolean } }[] };
+  for (const piece of replaced.pieces) piece.node.isConnected = false;
+  page.units = chapter(20);
+  await tick();
+  expect(page.reads).toBe(1);
+});
+
 it.each(["class", "click", "resize"])("looks for text that a %s revealed within 5 seconds", async (cause) => {
   page.units = chapter(3);
   scanner.start();
