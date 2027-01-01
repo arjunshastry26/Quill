@@ -25,29 +25,30 @@ import { getClientId } from "../lib/clientId";
 import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
+import { createLaneRunner, dedupAutoSaveTarget } from "./lanes";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
-import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
+import {
+  addUnsaved,
+  dropUnsaved,
+  findRun,
+  findUnsaved,
+  getSnapshot,
+  patchState,
+  setAutoScan,
+  showRun,
+  stateReady,
+  subscribe,
+  withPortrait,
+} from "./state";
+import type { Change } from "./state";
 
 const MENU_ID = "charviz-visualize";
 
 /* ---------- Running work ---------- */
 
-let queue: Promise<unknown> = Promise.resolve();
-
-/** Runs jobs one at a time and keeps the service worker alive while a request is pending. */
-function enqueue<T>(job: () => Promise<T>): Promise<T> {
-  const next = queue.then(async () => {
-    const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo(), 20_000);
-    try {
-      return await job();
-    } finally {
-      clearInterval(keepAlive);
-    }
-  });
-  queue = next.catch(() => undefined);
-  return next;
-}
+const lanes = createLaneRunner();
+const passageKey = (input: PipelineInput) => `${input.novelKey}\n${normalizeText(input.text)}`;
 
 async function createDeps(publish: (state: PipelineState) => void): Promise<PipelineDeps> {
   const settings = await getSettings();
@@ -71,11 +72,24 @@ function markParagraph(state: PipelineState, characterId: string, name: string):
 }
 
 async function save(
-  state: PipelineState,
+  /** Read inside the lane, so a second click sees what the first one saved. */
+  load: () => Promise<PipelineState>,
   edits: { name: string; traits: CharacterTraits },
+  /** Auto-save only: cards made since this moment may be the same new person. */
+  newSince?: number,
 ): Promise<PipelineState> {
-  const saved = await saveResult(state, edits);
-  showRun(saved);
+  const saved = await lanes.enqueue("save", async () => {
+    const state = await load();
+    const target =
+      newSince === undefined ? { state, edits } : await dedupAutoSaveTarget(state, edits, newSince);
+    const done = await saveResult(target.state, target.edits);
+    if (lanes.isReaderActive() && getSnapshot().current?.runId !== done.runId) {
+      dropUnsaved(done.runId);
+    } else {
+      showRun(done);
+    }
+    return done;
+  });
   patchState({ codexRevision: getSnapshot().codexRevision + 1 });
   if (saved.result?.savedCharacterId) {
     markParagraph(saved, saved.result.savedCharacterId, saved.result.name);
@@ -84,12 +98,13 @@ async function save(
 }
 
 async function run(input: PipelineInput, options: RunOptions = {}): Promise<PipelineState> {
-  return enqueue(async () => {
+  return lanes.enqueueFor(passageKey(input), async () => {
+    const startedAt = Date.now();
     const deps = await createDeps(showRun);
     const state = await runPipeline(input, options, deps);
     if (options.referenceId && state.status === "done") patchState({ pinnedReference: null });
     if (deps.settings.autoSave && state.status === "done" && state.result) {
-      return save(state, state.result);
+      return save(async () => state, state.result, options.forceNew ? undefined : startedAt);
     }
     return state;
   });
@@ -110,20 +125,28 @@ function isFatal(state: PipelineState): boolean {
 }
 
 async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
-  const state = await enqueue(async () => {
+  const state = await lanes.enqueue("scan", async () => {
+    // The reader is already having this passage painted, so do not pay for it twice.
+    await lanes.waitFor(passageKey(input));
+    const startedAt = Date.now();
     // Show a portrait that is still waiting to be bookmarked instead of painting it again.
     const painted = findUnsaved(input.novelKey, normalizeText(input.text));
     if (painted?.status === "done") {
-      showRun(painted);
+      if (!lanes.isReaderActive()) showRun(painted);
       return painted;
     }
     // Most paragraphs lead nowhere. Only a portrait or a failure may replace what is on screen.
     const deps = await createDeps((next) => {
-      if (next.result || next.status === "error") showRun(next);
+      if (lanes.isReaderActive()) {
+        // The portrait waits with the other unsaved ones instead of pushing the reader's away.
+        if (next.status === "done" && !deps.settings.autoSave) addUnsaved(next);
+      } else if (next.result || next.status === "error") {
+        showRun(next);
+      }
     });
     const result = await runPipeline(input, {}, deps);
     if (deps.settings.autoSave && result.status === "done" && result.result) {
-      return save(result, result.result);
+      return save(async () => result, result.result, startedAt);
     }
     return result;
   });
@@ -272,12 +295,19 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
       return null;
     case "REGENERATE":
-      await enqueue(async () =>
-        regenerate(requireRun(message.runId), message, await createDeps(showRun)),
-      );
+      await lanes.enqueueFor(message.runId, async () => {
+        // A bookmark that was pressed first must be part of what is repainted.
+        await lanes.enqueue("save", async () => undefined);
+        return regenerate(
+          await withPortrait(requireRun(message.runId)),
+          message,
+          await createDeps(showRun),
+        );
+      });
       return null;
     case "SAVE_RESULT":
-      await enqueue(() => save(requireRun(message.runId), message));
+      await lanes.waitFor(message.runId);
+      await save(() => withPortrait(requireRun(message.runId)), message);
       return null;
     case "RESTORE_RUN":
       restoreRun(message.runId);
@@ -295,15 +325,16 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
     case "CONSUME_FOCUS":
       patchState({ focusCharacterId: null });
       return null;
-    case "DELETE_CHARACTER": {
-      await deleteCharacter(message.characterId);
-      const { pinnedReference, codexRevision } = getSnapshot();
-      patchState({
-        codexRevision: codexRevision + 1,
-        pinnedReference: pinnedReference?.id === message.characterId ? null : pinnedReference,
+    case "DELETE_CHARACTER":
+      await lanes.enqueue("save", async () => {
+        await deleteCharacter(message.characterId);
+        const { pinnedReference, codexRevision } = getSnapshot();
+        patchState({
+          codexRevision: codexRevision + 1,
+          pinnedReference: pinnedReference?.id === message.characterId ? null : pinnedReference,
+        });
       });
       return null;
-    }
   }
 }
 
@@ -371,8 +402,14 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== PANEL_PORT) return;
-  const send = () =>
-    port.postMessage({ type: "SNAPSHOT", snapshot: getSnapshot() } satisfies PortMessage);
+  const send = (change: Change) => {
+    const snapshot = getSnapshot();
+    port.postMessage(
+      (change === "scan"
+        ? { type: "SCAN", autoScan: snapshot.autoScan }
+        : { type: "SNAPSHOT", snapshot }) satisfies PortMessage,
+    );
+  };
   let unsubscribe: () => void = () => undefined;
   let connected = true;
   port.onDisconnect.addListener(() => {
@@ -382,7 +419,7 @@ chrome.runtime.onConnect.addListener((port) => {
   void stateReady.then(() => {
     if (!connected) return;
     unsubscribe = subscribe(send);
-    send();
+    send("all");
   });
 });
 

@@ -337,11 +337,20 @@ export function PreviewTab(props: {
                     void command({ type: "RESTORE_RUN", runId: entry.runId })
                   }
                 >
-                  <img
-                    src={entry.result?.imageDataUrl ?? ""}
-                    alt={entry.result?.name ?? "Unsaved portrait"}
-                    className="size-14 rounded-md border border-line object-cover"
-                  />
+                  {entry.result?.imageDataUrl ? (
+                    <img
+                      src={entry.result.imageDataUrl}
+                      alt={entry.result.name}
+                      className="size-14 rounded-md border border-line object-cover"
+                    />
+                  ) : (
+                    <span
+                      aria-label={entry.result?.name ?? "Missing portrait"}
+                      className="flex size-14 items-center justify-center rounded-md border border-line bg-raised text-xs text-soft"
+                    >
+                      ?
+                    </span>
+                  )}
                 </button>
               </li>
             ))}

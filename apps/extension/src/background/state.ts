@@ -1,6 +1,8 @@
+import { PORTRAIT_PREFIX } from "@charviz/shared";
 import type { AutoScanStats, ExtensionSnapshot, PipelineState } from "@charviz/shared";
 
 const STATE_KEY = "charviz_state";
+const SCAN_KEY = "charviz_scan";
 const MAX_HISTORY = 6;
 
 const EMPTY: ExtensionSnapshot = {
@@ -12,17 +14,62 @@ const EMPTY: ExtensionSnapshot = {
   codexRevision: 0,
 };
 
+/** The heavy part of a painted run. Written once, under its own key. */
+interface Portrait {
+  imageDataUrl: string;
+  embedding: number[];
+}
+
+export type Change = "scan" | "all";
+
+/** `imageDataUrl` holds the portrait's storage key here, never the image itself. */
 let snapshot: ExtensionSnapshot = EMPTY;
-const listeners = new Set<(snapshot: ExtensionSnapshot) => void>();
+/** Portraits painted or used since this worker started. */
+const portraits = new Map<string, Portrait>();
+/** Portrait keys that exist in session storage. */
+let stored = new Set<string>();
+const listeners = new Set<(change: Change) => void>();
+
+function portraitKeys({ current, history }: ExtensionSnapshot): Set<string> {
+  return new Set(
+    [current, ...history]
+      .map((run) => run?.result?.imageDataUrl)
+      .filter((key): key is string => key?.startsWith(PORTRAIT_PREFIX) === true),
+  );
+}
+
+async function listSessionKeys(): Promise<string[]> {
+  if (typeof chrome.storage.session.getKeys === "function") {
+    return chrome.storage.session.getKeys();
+  }
+  return Object.keys(await chrome.storage.session.get(null));
+}
 
 /**
  * Restores state after Chrome restarts the service worker. A run that was still active
- * cannot be resumed, so it is reported as interrupted.
+ * cannot be resumed, so it is reported as interrupted. Also removes orphaned portrait keys
+ * that no run in the restored snapshot references.
  */
-export const stateReady: Promise<void> = chrome.storage.session.get(STATE_KEY).then((stored) => {
-  const saved = stored[STATE_KEY] as ExtensionSnapshot | undefined;
-  if (!saved) return;
-  snapshot = { ...EMPTY, ...saved };
+export const stateReady: Promise<void> = Promise.all([
+  chrome.storage.session.get([STATE_KEY, SCAN_KEY]),
+  listSessionKeys().catch(() => null),
+]).then(async ([saved, allKeys]) => {
+  snapshot = {
+    ...EMPTY,
+    ...(saved[STATE_KEY] as Partial<ExtensionSnapshot> | undefined),
+    autoScan: (saved[SCAN_KEY] as ExtensionSnapshot["autoScan"] | undefined) ?? {},
+  };
+  const used = portraitKeys(snapshot);
+  if (allKeys) {
+    const existing = allKeys.filter((key) => key.startsWith(PORTRAIT_PREFIX));
+    const orphans = existing.filter((key) => !used.has(key));
+    stored = new Set(existing.filter((key) => used.has(key)));
+    if (orphans.length > 0) {
+      await chrome.storage.session.remove(orphans).catch(console.error);
+    }
+  } else {
+    stored = used;
+  }
   const { current } = snapshot;
   if (current?.status === "running") {
     snapshot.current = {
@@ -42,20 +89,124 @@ export function getSnapshot(): ExtensionSnapshot {
   return snapshot;
 }
 
-export function subscribe(listener: (snapshot: ExtensionSnapshot) => void): () => void {
+export function subscribe(listener: (change: Change) => void): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);
 }
 
+/** Moves a portrait out of the run, because the run is written and sent again on every change. */
+function lighten(run: PipelineState | null, items: Record<string, unknown>): PipelineState | null {
+  const { result } = run ?? {};
+  if (!run || !result?.imageDataUrl?.startsWith("data:")) return run;
+  const key = `${PORTRAIT_PREFIX}${run.runId}:${result.seed}`;
+  if (!stored.has(key)) {
+    const portrait: Portrait = { imageDataUrl: result.imageDataUrl, embedding: result.embedding };
+    portraits.set(key, portrait);
+    stored.add(key);
+    items[key] = portrait;
+  }
+  return { ...run, result: { ...result, imageDataUrl: key, embedding: [] } };
+}
+
+/** The run with its portrait and embedding, for saving or repainting it. */
+export async function withPortrait(run: PipelineState): Promise<PipelineState> {
+  const key = run.result?.imageDataUrl;
+  if (!run.result || !key?.startsWith(PORTRAIT_PREFIX)) return run;
+  const portrait =
+    portraits.get(key) ?? ((await chrome.storage.session.get(key))[key] as Portrait | undefined);
+  if (!portrait) throw new Error("This result is no longer available. Highlight the passage again.");
+  return { ...run, result: { ...run.result, ...portrait } };
+}
+
+let outbox: Promise<unknown> = Promise.resolve();
+
+/** Resolves after all queued session storage writes finish. */
+export function flushState(): Promise<void> {
+  return outbox.then(() => undefined);
+}
+
+/** Over quota: drop oldest unsaved portraits from history until the write succeeds. */
+async function retryWithoutOldest(items: Record<string, unknown>): Promise<boolean> {
+  while (snapshot.history.length > 0) {
+    const oldest = snapshot.history[snapshot.history.length - 1];
+    snapshot = { ...snapshot, history: snapshot.history.slice(0, -1) };
+    const stillUsed = portraitKeys(snapshot);
+    const oldKey = oldest?.result?.imageDataUrl;
+    const toRemove: string[] = [];
+    if (oldKey?.startsWith(PORTRAIT_PREFIX) && !stillUsed.has(oldKey)) {
+      stored.delete(oldKey);
+      portraits.delete(oldKey);
+      delete items[oldKey];
+      toRemove.push(oldKey);
+    }
+    const { autoScan: _, ...rest } = snapshot;
+    items[STATE_KEY] = rest;
+    if (toRemove.length > 0) {
+      await chrome.storage.session.remove(toRemove).catch(() => undefined);
+    }
+    try {
+      await chrome.storage.session.set(items);
+      return true;
+    } catch {
+      // Still over quota; keep dropping the oldest unsaved portrait.
+    }
+  }
+  return false;
+}
+
 export function patchState(patch: Partial<ExtensionSnapshot>): void {
+  const items: Record<string, unknown> = {};
   snapshot = { ...snapshot, ...patch };
-  const latest = snapshot;
-  chrome.storage.session.set({ [STATE_KEY]: latest }).catch(() => {
-    // Over quota: the older unsaved portraits are the only expendable part.
-    snapshot = { ...snapshot, history: [] };
-    return chrome.storage.session.set({ [STATE_KEY]: snapshot }).catch(console.error);
-  });
-  for (const listener of listeners) listener(latest);
+  const keys = Object.keys(patch);
+  const scanOnly = keys.length > 0 && keys.every((key) => key === "autoScan");
+  if (!scanOnly) {
+    snapshot.current = lighten(snapshot.current, items);
+    snapshot.history = snapshot.history.map((run) => lighten(run, items) as PipelineState);
+    const { autoScan: _, ...rest } = snapshot;
+    items[STATE_KEY] = rest;
+  }
+  if (patch.autoScan !== undefined) items[SCAN_KEY] = patch.autoScan;
+
+  const used = portraitKeys(snapshot);
+  const gone = scanOnly ? [] : [...stored].filter((key) => !used.has(key));
+  for (const key of gone) {
+    stored.delete(key);
+    portraits.delete(key);
+  }
+  outbox = outbox
+    .then(async () => {
+      const removeGone = async () => {
+        if (gone.length > 0) await chrome.storage.session.remove(gone).catch(console.error);
+      };
+      try {
+        // The new state first: if Chrome stops us in between, a spare portrait is left, not a missing one.
+        await chrome.storage.session.set(items).catch(async (error) => {
+          if (gone.length === 0) throw error;
+          await removeGone();
+          await chrome.storage.session.set(items);
+        });
+        await removeGone();
+        return scanOnly ? ("scan" as const) : ("all" as const);
+      } catch (error) {
+        if (!scanOnly && (await retryWithoutOldest(items))) {
+          return "all" as const;
+        }
+        console.error(error);
+        return scanOnly ? ("scan" as const) : ("all" as const);
+      }
+    })
+    // After the write, so a panel that is told about a portrait can load it.
+    .then((change) => {
+      for (const listener of listeners) {
+        try {
+          listener(change);
+        } catch (error) {
+          console.error(error);
+        }
+      }
+    })
+    // One failure must not stop every later write.
+    .catch(console.error);
 }
 
 function isUnsaved(state: PipelineState | null): state is PipelineState {
@@ -88,6 +239,17 @@ export function showRun(state: PipelineState): void {
     current: state,
     history: (isUnsaved(current) ? [current, ...remaining] : remaining).slice(0, MAX_HISTORY),
   });
+}
+
+/** Adds a finished portrait to the unsaved ones without replacing what is on screen. */
+export function addUnsaved(state: PipelineState): void {
+  const remaining = snapshot.history.filter((entry) => entry.runId !== state.runId);
+  patchState({ history: [state, ...remaining].slice(0, MAX_HISTORY) });
+}
+
+/** Removes a run from the unsaved ones, once it has been saved. */
+export function dropUnsaved(runId: string): void {
+  patchState({ history: snapshot.history.filter((entry) => entry.runId !== runId) });
 }
 
 export function setAutoScan(tabId: number, stats: AutoScanStats | null): void {
