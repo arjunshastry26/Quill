@@ -169,7 +169,7 @@ To block other websites as well, set `ALLOWED_ORIGIN` in `apps/worker/wrangler.j
 
 ## What it costs
 
-- **Images:** a new portrait uses about 104 Neurons and an edit about 126. Cloudflare's free 10,000 a day covers roughly 80 to 95 images.
+- **Images:** a new portrait uses about 104 Neurons and an edit about 110. Cloudflare's free 10,000 a day covers roughly 80 to 95 images.
 - **Text:** Sarvam bills by the token. Auto-Scan runs the low-cost Prism check first, so most paragraphs go no further.
 
 Your Cloudflare and Sarvam dashboards have the exact figures.
@@ -201,4 +201,3 @@ npm run typecheck && npm test && npm run build
 | Output was flagged | Cloudflare's safety filter stopped the image. Press **Regenerate**, or highlight a different part of the passage. |
 | No **Visualize** button | Refresh pages that were open before you loaded the extension. It doesn't run on `file://` pages. |
 | An outfit change drew a new person | Bookmark the first portrait before you highlight the change. |
-| Edits fail or ignore the saved portrait | Lower `EDIT_REFERENCE_MAX_SIDE` in `packages/shared/src/constants.ts` to 511, then rebuild the extension. |
