@@ -2,6 +2,7 @@ import type { ApiErrorBody, CharacterExtraction, PortraitQuota } from "@charviz/
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorkerEnv } from "../apps/worker/src/env";
 import worker, { QuotaCounter } from "../apps/worker/src/index";
+import { isBase64 } from "../apps/worker/src/render";
 
 const PNG = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
@@ -179,6 +180,47 @@ describe("auth and routing", () => {
     expect((await worker.fetch(new Request("https://proxy.test/gate"), baseEnv)).status).toBe(405);
     expect((await post("/gate", { text: "" })).status).toBe(400);
     expect((await post("/gate", { text: "x".repeat(70_000) })).status).toBe(413);
+  });
+  it("reads a body of any stated length, and never more than the limit allows", async () => {
+    fetchMock.mockImplementation(async () => reply({}, 400));
+    const LIMIT = 64 * 1024;
+    /** Sends `size` bytes of JSON in 4 KB pieces, and reports how many bytes the Worker took. */
+    const send = async (size: number, headers: Record<string, string> = {}) => {
+      const json = new TextEncoder().encode(JSON.stringify({ text: "x" }).padEnd(size));
+      let taken = 0;
+      const body = new ReadableStream({
+        type: "bytes",
+        pull(controller) {
+          const piece = json.slice(taken, taken + 4096);
+          taken += piece.byteLength;
+          if (piece.byteLength > 0) controller.enqueue(piece);
+          if (taken >= size) controller.close();
+          if (taken >= size) controller.byobRequest?.respond(0);
+        },
+      });
+      const init = { method: "POST", headers, body, duplex: "half" };
+      const response = await worker.fetch(new Request(urlFor("/gate"), init), baseEnv);
+      return { code: (await errorOf(response)).code, taken };
+    };
+    // UPSTREAM_REJECTED is the stand-in for Sarvam answering, so the body was read and understood.
+    const wrong = ["10", "60000"].map((length) => ({ "content-length": length }));
+    for (const headers of [undefined, ...wrong]) {
+      const read = vi.spyOn(ReadableStreamBYOBReader.prototype, "read");
+      const fits = await send(LIMIT, headers);
+      expect(fits).toEqual({ code: "UPSTREAM_REJECTED", taken: LIMIT });
+      // 16 pieces arrive. The runtime gathers them, so the Worker itself runs only a few times.
+      expect(read.mock.calls.length).toBeGreaterThan(0);
+      expect(read.mock.calls.length).toBeLessThanOrEqual(3);
+      read.mockRestore();
+      const over = await send(LIMIT + 1, headers);
+      expect(over.code).toBe("PAYLOAD_TOO_LARGE");
+      const huge = await send(LIMIT * 20, headers);
+      expect(huge.code).toBe("PAYLOAD_TOO_LARGE");
+      expect(huge.taken).toBeLessThanOrEqual(LIMIT + 2 * 4096);
+    }
+    const honest = await send(LIMIT * 20, { "content-length": String(LIMIT * 20) });
+    expect(honest).toMatchObject({ code: "PAYLOAD_TOO_LARGE" });
+    expect(honest.taken).toBeLessThanOrEqual(4096);
   });
   it("explains a missing Sarvam key", async () => {
     const response = await post("/gate", { text: "x" }, { AI: baseEnv.AI, QUOTA: baseEnv.QUOTA });
@@ -463,6 +505,29 @@ describe("POST /render", () => {
     expect((await postForm({ prompt: "x", steps: "4" })).status).toBe(400);
     expect((await post("/render", { prompt: "x" })).status).toBe(415);
   });
+  it("checks the whole picture without matching every character of a good one", async () => {
+    const middle = Math.floor(PNG.length / 2);
+    for (const bad of ["!", " ", "\n", "=", "-", "\u00e9"]) {
+      aiRun.mockResolvedValue({ image: PNG.slice(0, middle) + bad + PNG.slice(middle + 1) });
+      const response = await postForm({ prompt: "x" });
+      expect(response.status).toBe(502);
+      expect((await errorOf(response)).code).toBe("RENDER_BAD_RESPONSE");
+    }
+
+    const pattern = /^[A-Za-z0-9+/]+={0,2}$/;
+    const pieces = ["", "QUJD", "QUI=", "QQ==", "QR==", "A", "AB", "=", "==", "====", " ", "\n", "-"];
+    for (const a of pieces) {
+      for (const b of pieces) {
+        for (const c of pieces) expect(isBase64(a + b + c)).toBe(pattern.test(a + b + c));
+      }
+    }
+
+    const test = vi.spyOn(RegExp.prototype, "test");
+    const good = isBase64("QUJD".repeat(1000));
+    const matched = test.mock.calls.length;
+    test.mockRestore();
+    expect([good, matched]).toEqual([true, 0]);
+  });
 });
 
 describe("daily portraits", () => {
@@ -525,5 +590,134 @@ describe("daily portraits", () => {
   it("uses the default limits when none are set", async () => {
     const env = { ...baseEnv, QUOTA: quotaNamespace() };
     expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 10, left: 10 });
+  });
+  it("times out after 5 seconds when the quota object hangs without calling upstream", async () => {
+    vi.useFakeTimers();
+    const hangingQuota: WorkerEnv["QUOTA"] = {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: () => new Promise<Response>(() => undefined),
+      }),
+    };
+    const env: WorkerEnv = { ...baseEnv, QUOTA: hangingQuota };
+
+    const quotaReq = worker.fetch(new Request(urlFor("/quota", ANA)), env);
+    const embedReq = post(`/embed?client=${ANA}`, { text: "Ethan" }, env);
+    const renderReq = postForm({ prompt: "A portrait" }, env, ANA);
+
+    let settled = false;
+    const all = Promise.all([quotaReq, embedReq, renderReq]).finally(() => {
+      settled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(4_900);
+    expect(settled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(100);
+    const responses = await all;
+    for (const response of responses) {
+      expect(response.status).toBe(504);
+      expect(await errorOf(response)).toMatchObject({
+        code: "UPSTREAM_TIMEOUT",
+        retryable: true,
+      });
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(aiRun).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("clears the quota timeout timer when calls succeed", async () => {
+    vi.useFakeTimers();
+    const env = limited("2", "10");
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, limit: 2, left: 2 });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  /** Counts straight away, but answers the given actions 7 seconds late. */
+  function slowQuota(slow: string[], vars: Partial<WorkerEnv> = {}) {
+    const real = quotaNamespace(vars);
+    const counter = real.get(real.idFromName("portraits"));
+    const quota: WorkerEnv["QUOTA"] = {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: async (url, init) => {
+          const response = await counter.fetch(url, init);
+          const { action } = JSON.parse(String(init?.body)) as { action: string };
+          if (slow.includes(action)) await new Promise((done) => setTimeout(done, 7_000));
+          return response;
+        },
+      }),
+    };
+    return { ...baseEnv, QUOTA: quota };
+  }
+  /** Paints one portrait, and returns the response plus the work left for after it. */
+  async function paintSlowly(env: WorkerEnv) {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const form = new FormData();
+    form.append("prompt", "x");
+    const background: Promise<unknown>[] = [];
+    let response: Response | undefined;
+    const painting = worker
+      .fetch(new Request(urlFor("/render", ANA), { method: "POST", body: form }), env, {
+        waitUntil: (work) => void background.push(work),
+      })
+      .then((result) => (response = result));
+    // Form parsing runs on real time, so wait for the slow answer's timer before moving the clock.
+    await vi.waitUntil(() => vi.getTimerCount() === 2);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await painting;
+    const finish = async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await Promise.all(background);
+    };
+    return { response: response as unknown as Response, finish };
+  }
+  it("gives a portrait back when the count is answered too late", async () => {
+    const env = slowQuota(["take"]);
+    const { response, finish } = await paintSlowly(env);
+    expect(await errorOf(response)).toMatchObject({ code: "UPSTREAM_TIMEOUT", retryable: true });
+    expect(aiRun).not.toHaveBeenCalled();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 1 });
+    await finish();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0 });
+  });
+  it("does not refund a late answer that refused the portrait", async () => {
+    const env = slowQuota(["take"], { PORTRAITS_PER_USER: "0" });
+    const { response, finish } = await paintSlowly(env);
+    expect(response.status).toBe(504);
+    await finish();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0, left: 0 });
+  });
+  it("reports why the painting failed when the refund is slow", async () => {
+    aiRun.mockRejectedValue(new Error("3030: Your output has been flagged."));
+    const env = slowQuota(["refund"]);
+    const { response, finish } = await paintSlowly(env);
+    expect(await errorOf(response)).toMatchObject({ code: "CONTENT_FLAGGED", retryable: false });
+    await finish();
+    expect(await quotaOf(ANA, env)).toMatchObject({ used: 0 });
+  });
+  it("reports why the painting failed when the refund fails", async () => {
+    aiRun.mockRejectedValue(new Error("3030: Your output has been flagged."));
+    const counter = baseEnv.QUOTA.get("portraits");
+    const quota: WorkerEnv["QUOTA"] = {
+      idFromName: (name) => name,
+      get: () => ({
+        fetch: async (url, init) => {
+          if (String(init?.body).includes("refund")) throw new Error("storage is down");
+          return counter.fetch(url, init);
+        },
+      }),
+    };
+    const response = await paint({ ...baseEnv, QUOTA: quota }, ANA);
+    expect(await errorOf(response)).toMatchObject({ code: "CONTENT_FLAGGED", retryable: false });
+  });
+  it("still uses up everyone's portraits when the refund is slow", async () => {
+    aiRun.mockRejectedValue(
+      new Error("4006: you have used up your daily free allocation of 10,000 neurons"),
+    );
+    const env = slowQuota(["refund"]);
+    const { response, finish } = await paintSlowly(env);
+    expect(await errorOf(response)).toMatchObject({ code: "SERVICE_LIMIT_REACHED" });
+    await finish();
+    expect(await quotaOf(BEN, env)).toMatchObject({ used: 0, left: 0 });
   });
 });

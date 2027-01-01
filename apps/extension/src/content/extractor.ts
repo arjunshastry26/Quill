@@ -176,6 +176,35 @@ export function rangeOf(unit: TextUnit): Range | null {
   return range;
 }
 
+const probes = new WeakMap<Document, Range>();
+
+/**
+ * Reuses one Range per document for transient reads. Chrome updates every live
+ * Range on each DOM removal, so creating one per paragraph slows down the page.
+ */
+export function withUnitRange<T>(unit: TextUnit, read: (range: Range) => T): T | undefined {
+  const first = unit.pieces[0];
+  const last = unit.pieces[unit.pieces.length - 1];
+  if (!first?.node.isConnected || !last?.node.isConnected) return undefined;
+  // The page may have shortened its text since it was read.
+  if (first.start > first.node.length || last.end > last.node.length) return undefined;
+  const doc = first.node.ownerDocument;
+  let range = probes.get(doc);
+  if (!range) {
+    range = doc.createRange();
+    probes.set(doc, range);
+  }
+  range.setStart(first.node, first.start);
+  range.setEnd(last.node, last.end);
+  try {
+    return read(range);
+  } finally {
+    // Park the probe at the document start so it does not retain detached text nodes.
+    range.setStart(doc, 0);
+    range.collapse(true);
+  }
+}
+
 interface Box {
   left: number;
   top: number;
@@ -227,9 +256,8 @@ function clipToScrollers(box: Box, element: Element): Box {
 
 /** True when at least `ratio` of the text, or of the window's height, is showing. */
 export function isOnScreen(unit: TextUnit, ratio: number): boolean {
-  const range = rangeOf(unit);
-  if (!range) return false;
-  const rects = Array.from(range.getClientRects());
+  const rects = withUnitRange(unit, (range) => Array.from(range.getClientRects()));
+  if (!rects) return false;
   const total = rects.reduce((sum, rect) => sum + area(rect), 0);
   let box = visibleBox(unit);
   if (total === 0 || !rects.some((rect) => area(intersect(rect, box)) > 0)) return false;
