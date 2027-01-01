@@ -90,6 +90,17 @@ export function showRun(state: PipelineState): void {
   });
 }
 
+/** Adds a finished portrait to the unsaved ones without replacing what is on screen. */
+export function addUnsaved(state: PipelineState): void {
+  const remaining = snapshot.history.filter((entry) => entry.runId !== state.runId);
+  patchState({ history: [state, ...remaining].slice(0, MAX_HISTORY) });
+}
+
+/** Removes a run from the unsaved ones, once it has been saved. */
+export function dropUnsaved(runId: string): void {
+  patchState({ history: snapshot.history.filter((entry) => entry.runId !== runId) });
+}
+
 export function setAutoScan(tabId: number, stats: AutoScanStats | null): void {
   const autoScan = { ...snapshot.autoScan };
   if (stats) autoScan[tabId] = stats;

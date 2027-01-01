@@ -26,29 +26,27 @@ import { normalizeText, resolveNovelKey } from "../lib/filter";
 import { toEditJpeg, toStorageWebp } from "../lib/image";
 import { getSettings } from "../lib/settings";
 import { recordUsage } from "../lib/usage";
+import { createLaneRunner, dedupAutoSaveTarget } from "./lanes";
 import { regenerate, runPipeline, saveResult } from "./pipeline";
 import type { PipelineDeps, RunOptions } from "./pipeline";
-import { findRun, findUnsaved, getSnapshot, patchState, setAutoScan, showRun, stateReady, subscribe } from "./state";
+import {
+  addUnsaved,
+  dropUnsaved,
+  findRun,
+  findUnsaved,
+  getSnapshot,
+  patchState,
+  setAutoScan,
+  showRun,
+  stateReady,
+  subscribe,
+} from "./state";
 
 const MENU_ID = "charviz-visualize";
 
 /* ---------- Running work ---------- */
 
-let queue: Promise<unknown> = Promise.resolve();
-
-/** Runs jobs one at a time and keeps the service worker alive while a request is pending. */
-function enqueue<T>(job: () => Promise<T>): Promise<T> {
-  const next = queue.then(async () => {
-    const keepAlive = setInterval(() => void chrome.runtime.getPlatformInfo(), 20_000);
-    try {
-      return await job();
-    } finally {
-      clearInterval(keepAlive);
-    }
-  });
-  queue = next.catch(() => undefined);
-  return next;
-}
+const lanes = createLaneRunner();
 
 async function createDeps(publish: (state: PipelineState) => void): Promise<PipelineDeps> {
   const settings = await getSettings();
@@ -75,9 +73,17 @@ function markParagraph(state: PipelineState, characterId: string, name: string):
 async function save(
   state: PipelineState,
   edits: { name: string; traits: CharacterTraits },
+  options: { autoSave?: boolean } = {},
 ): Promise<PipelineState> {
-  const saved = await saveResult(state, edits);
-  showRun(saved);
+  const saved = await lanes.enqueue("save", async () => {
+    const target = options.autoSave ? await dedupAutoSaveTarget(state, edits) : { state, edits };
+    return saveResult(target.state, target.edits);
+  });
+  if (lanes.isReaderActive() && getSnapshot().current?.runId !== saved.runId) {
+    dropUnsaved(saved.runId);
+  } else {
+    showRun(saved);
+  }
   patchState({ codexRevision: getSnapshot().codexRevision + 1 });
   if (saved.result?.savedCharacterId) {
     markParagraph(saved, saved.result.savedCharacterId, saved.result.name);
@@ -86,12 +92,12 @@ async function save(
 }
 
 async function run(input: PipelineInput, options: RunOptions = {}): Promise<PipelineState> {
-  return enqueue(async () => {
+  return lanes.enqueue("reader", async () => {
     const deps = await createDeps(showRun);
     const state = await runPipeline(input, options, deps);
     if (options.referenceId && state.status === "done") patchState({ pinnedReference: null });
     if (deps.settings.autoSave && state.status === "done" && state.result) {
-      return save(state, state.result);
+      return save(state, state.result, { autoSave: true });
     }
     return state;
   });
@@ -112,20 +118,25 @@ function isFatal(state: PipelineState): boolean {
 }
 
 async function scanParagraph(input: PipelineInput): Promise<ScanReply> {
-  const state = await enqueue(async () => {
+  const state = await lanes.enqueue("scan", async () => {
     // Show a portrait that is still waiting to be bookmarked instead of painting it again.
     const painted = findUnsaved(input.novelKey, normalizeText(input.text));
     if (painted?.status === "done") {
-      showRun(painted);
+      if (!lanes.isReaderActive()) showRun(painted);
       return painted;
     }
     // Most paragraphs lead nowhere. Only a portrait or a failure may replace what is on screen.
     const deps = await createDeps((next) => {
-      if (next.result || next.status === "error") showRun(next);
+      if (lanes.isReaderActive()) {
+        // The portrait waits with the other unsaved ones instead of pushing the reader's away.
+        if (next.status === "done" && !deps.settings.autoSave) addUnsaved(next);
+      } else if (next.result || next.status === "error") {
+        showRun(next);
+      }
     });
     const result = await runPipeline(input, {}, deps);
     if (deps.settings.autoSave && result.status === "done" && result.result) {
-      return save(result, result.result);
+      return save(result, result.result, { autoSave: true });
     }
     return result;
   });
@@ -280,12 +291,13 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
       await run(requireRun(message.runId).input, { bypassChecks: true, forceNew: true });
       return null;
     case "REGENERATE":
-      await enqueue(async () =>
+      await lanes.enqueueForRun(message.runId, async () =>
         regenerate(requireRun(message.runId), message, await createDeps(showRun)),
       );
       return null;
     case "SAVE_RESULT":
-      await enqueue(() => save(requireRun(message.runId), message));
+      await lanes.waitForRun(message.runId);
+      await save(requireRun(message.runId), message);
       return null;
     case "RESTORE_RUN":
       restoreRun(message.runId);
@@ -303,15 +315,16 @@ async function handlePanelMessage(message: PanelMessage): Promise<unknown> {
     case "CONSUME_FOCUS":
       patchState({ focusCharacterId: null });
       return null;
-    case "DELETE_CHARACTER": {
-      await deleteCharacter(message.characterId);
-      const { pinnedReference, codexRevision } = getSnapshot();
-      patchState({
-        codexRevision: codexRevision + 1,
-        pinnedReference: pinnedReference?.id === message.characterId ? null : pinnedReference,
+    case "DELETE_CHARACTER":
+      await lanes.enqueue("save", async () => {
+        await deleteCharacter(message.characterId);
+        const { pinnedReference, codexRevision } = getSnapshot();
+        patchState({
+          codexRevision: codexRevision + 1,
+          pinnedReference: pinnedReference?.id === message.characterId ? null : pinnedReference,
+        });
       });
       return null;
-    }
     case "CLEAR_SEEN":
       return clearSeen(message.novelKey);
     case "CODEX_CHANGED":
