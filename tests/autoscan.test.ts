@@ -34,7 +34,13 @@ beforeEach(() => {
     addEventListener: nothing,
     removeEventListener: nothing,
   });
-  vi.stubGlobal("document", { hidden: false, body: {}, documentElement: {} });
+  vi.stubGlobal("document", {
+    hidden: false,
+    body: {},
+    documentElement: {},
+    addEventListener: nothing,
+    removeEventListener: nothing,
+  });
   vi.stubGlobal(
     "MutationObserver",
     class {

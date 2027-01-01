@@ -2,6 +2,7 @@ import type { ParagraphMark, ScanReply } from "@charviz/shared";
 import { shouldSkipParagraph } from "../lib/filter";
 import { guessChapter, isOnScreen, keepPlaces, Lookout, readPage, unitContext } from "./extractor";
 import type { TextUnit } from "./extractor";
+import { MARK_ATTRIBUTE } from "./marks";
 import { send } from "./messaging";
 
 const DWELL_MS = 1200;
@@ -11,9 +12,10 @@ const TICK_MS = 400;
 const REREAD_MS = 5000;
 /** Re-reads a page that reports no change, for text that only a style sheet or the pointer reveals. */
 const QUIET_REREAD_MS = 30_000;
-/** What reveals text that is already on the page. Too frequent on some pages to follow one by one. */
-const REVEALING_EVENTS = ["click", "resize"];
-const REVEALING_ATTRIBUTES = ["class", "style", "hidden", "open"];
+/** What can reveal text that is already on the page, besides any change of an attribute. */
+const REVEALING_EVENTS = ["click", "resize", "hashchange"];
+/** Time for a page that fades out and in to finish turning. */
+const SETTLE_MS = 800;
 /** Less story text than this means the chapter is probably drawn as images. */
 const MIN_READABLE_CHARS = 200;
 const READABLE_GRACE_MS = 4000;
@@ -35,9 +37,15 @@ export class AutoScanner {
   private styles: MutationObserver | null = null;
   /** Whether text may have appeared that was not reported as new. */
   private unsure = true;
+  private changedAt = 0;
   private readonly onRestyle = () => {
     this.unsure = true;
+    this.changedAt = performance.now();
     this.styles?.disconnect();
+  };
+  private scrolled = true;
+  private readonly onScroll = () => {
+    this.scrolled = true;
   };
   private startedAt = 0;
   /** When each paragraph came into view. Keyed by text, as sites often rebuild their elements. */
@@ -66,8 +74,14 @@ export class AutoScanner {
     this.mutations = new MutationObserver(() => {
       this.stale = true;
     });
-    this.styles = new MutationObserver(this.onRestyle);
+    this.styles = new MutationObserver((changes) => {
+      // Quill's own mark changes nothing else.
+      if (changes.some((change) => change.attributeName !== MARK_ATTRIBUTE)) this.onRestyle();
+    });
     for (const type of REVEALING_EVENTS) window.addEventListener(type, this.onRestyle, true);
+    window.addEventListener("scroll", this.onScroll, true);
+    // Style sheets and pictures. Their events do not reach the window.
+    document.addEventListener("load", this.onRestyle, true);
     this.timer = window.setInterval(() => this.tick(), TICK_MS);
     this.report();
     this.tick();
@@ -83,6 +97,8 @@ export class AutoScanner {
     this.styles?.disconnect();
     this.styles = null;
     for (const type of REVEALING_EVENTS) window.removeEventListener(type, this.onRestyle, true);
+    window.removeEventListener("scroll", this.onScroll, true);
+    document.removeEventListener("load", this.onRestyle, true);
     this.visibleSince.clear();
     this.units = [];
     this.lookout = null;
@@ -101,10 +117,12 @@ export class AutoScanner {
     const suspects = this.stale || this.unsure ? this.units : this.units.slice(0, 1);
     const detached = suspects.some((unit) => !unit.pieces[0]?.node.isConnected);
     const due =
-      sinceRead >= (this.unsure ? REREAD_MS : QUIET_REREAD_MS) ||
+      (this.unsure && sinceRead >= REREAD_MS && now - this.changedAt >= SETTLE_MS) ||
+      sinceRead >= QUIET_REREAD_MS ||
       (this.stale && sinceRead >= TICK_MS * 2);
     if (due || detached || this.units.length === 0) this.read(now);
-    this.lookout?.begin(now);
+    this.lookout?.begin(now, this.scrolled);
+    this.scrolled = false;
     this.units.forEach((unit, index) => {
       if (this.handled.has(unit.text)) return;
       if (!this.lookout?.mayShow(unit) || !isOnScreen(unit, VISIBLE_RATIO)) {
@@ -122,15 +140,12 @@ export class AutoScanner {
     // A change of style can move text in ways its element does not show.
     if (!this.unsure && now - this.readAt < QUIET_REREAD_MS) keepPlaces(this.units, units);
     this.units = units;
-    this.lookout = new Lookout();
+    this.lookout = new Lookout(units);
     this.stale = false;
     this.readAt = now;
     // Observed again each time, as some sites replace the whole body to turn a page.
     this.mutations?.observe(document.body, { childList: true, subtree: true, characterData: true });
-    this.styles?.observe(document.documentElement, {
-      attributeFilter: REVEALING_ATTRIBUTES,
-      subtree: true,
-    });
+    this.styles?.observe(document.documentElement, { attributes: true, subtree: true });
     const enough = this.hasEnoughText();
     this.unsure = hasHiddenParts || !enough;
     this.checkReadable(enough, now);

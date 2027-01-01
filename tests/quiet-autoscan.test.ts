@@ -50,7 +50,7 @@ let listeners: Map<string, Set<() => void>>;
 
 class FakeObserver {
   kinds: string[] = [];
-  constructor(readonly notify: () => void) {}
+  constructor(readonly notify: (records: { attributeName?: string }[]) => void) {}
   observe(_node: unknown, options: object): void {
     this.kinds.push(...Object.keys(options));
     observers.add(this);
@@ -61,11 +61,22 @@ class FakeObserver {
   }
 }
 
-const change = (kind: "childList" | "attributeFilter") => {
-  for (const observer of [...observers]) if (observer.kinds.includes(kind)) observer.notify();
+const change = (kind: "childList" | "attributes", attributeName = "class") => {
+  for (const observer of [...observers]) {
+    if (observer.kinds.includes(kind)) observer.notify([{ attributeName }]);
+  }
 };
+const happens = (type: string) => {
+  for (const listener of listeners.get(type) ?? []) listener();
+};
+const addEventListener = (type: string, listener: () => void) =>
+  listeners.set(type, (listeners.get(type) ?? new Set()).add(listener));
+const removeEventListener = (type: string, listener: () => void) =>
+  listeners.get(type)?.delete(listener);
 
 const doc = {
+  addEventListener,
+  removeEventListener,
   body: {},
   documentElement: { scrollHeight: 0 },
   hidden: false,
@@ -146,9 +157,8 @@ beforeEach(() => {
   vi.stubGlobal("window", {
     ...WINDOW,
     setInterval: globalThis.setInterval,
-    addEventListener: (type: string, listener: () => void) =>
-      listeners.set(type, (listeners.get(type) ?? new Set()).add(listener)),
-    removeEventListener: (type: string, listener: () => void) => listeners.get(type)?.delete(listener),
+    addEventListener,
+    removeEventListener,
   });
   vi.stubGlobal("document", doc);
   vi.stubGlobal("MutationObserver", FakeObserver);
@@ -313,7 +323,7 @@ it("looks again within 5 seconds when a style moved text in an element that stay
   await wait(800);
   accepted = [];
   line = 60;
-  change("attributeFilter");
+  change("attributes");
   await wait(5_000 + 4 * TICK);
   expect(names()).toContain("P25");
 });
@@ -356,15 +366,84 @@ it("reads again at once when text was replaced where the page does not report it
   expect(page.reads).toBe(1);
 });
 
-it.each(["class", "click", "resize"])("looks for text that a %s revealed within 5 seconds", async (cause) => {
+it.each(["class", "data-page", "click", "resize", "load"])("looks for text that a %s revealed within 5 seconds", async (cause) => {
   page.units = chapter(3);
   scanner.start();
   await wait(1_200);
   page.units = [...page.units, paragraph("Spoiler", () => column(3 * HEIGHT))];
-  if (cause === "class") change("attributeFilter");
-  else for (const listener of listeners.get(cause) ?? []) listener();
+  if (cause === "class" || cause === "data-page") change("attributes", cause);
+  else happens(cause);
   await wait(5_200);
   expect(names()).toContain("Spoiler");
+});
+
+it("does not read the page again for its own marks", async () => {
+  page.units = chapter(3);
+  scanner.start();
+  await wait(1_200);
+  page.reads = 0;
+  change("attributes", "data-charviz-id");
+  await wait(6_000);
+  expect(page.reads).toBe(0);
+});
+
+it("waits for a page that fades out and in before reading it", async () => {
+  page.units = chapter(3);
+  scanner.start();
+  await wait(6_000);
+  change("attributes", "class");
+  await wait(600);
+  // Only now is the next page there.
+  page.units = [paragraph("Next", () => column(0))];
+  await wait(3 * TICK + 1_200);
+  expect(names()).toContain("Next");
+});
+
+it("sees every stop between far apart paragraphs while a note stays on screen", async () => {
+  const note = paragraph("Note", () => column(scrollY + 10));
+  const far = Array.from({ length: 8 }, (_, i) => paragraph(`P${i}`, () => column((i + 1) * 3_000)));
+  page.units = [note, ...far];
+  scanner.start();
+  await wait(2_400);
+  for (let stop = 1; stop <= 8; stop += 1) {
+    scrollY = stop * 3_000 - 300;
+    happens("scroll");
+    await wait(4 * TICK);
+  }
+  expect(names()).toEqual(["Note", ...far.map((_, i) => `P${i}`)]);
+});
+
+it("sees text that a picture pushed down inside an element that keeps its size", async () => {
+  // Loose text in a column that is as tall as the longer column beside it.
+  let picture = 0;
+  const story = element(() => column(0, 40_000), { scrollHeight: 40_000 });
+  page.units = Array.from({ length: 100 }, (_, i) =>
+    paragraph(`P${i}`, () => column(i * HEIGHT + (i ? picture : 0)), story),
+  );
+  scanner.start();
+  await wait(800);
+  picture = 3_000;
+  scrollY = 3_000 + 40 * HEIGHT;
+  await wait(2_000 + 4 * TICK);
+  expect(names()).toEqual(expect.arrayContaining(["P40", "P41", "P42", "P43", "P44", "P45"]));
+});
+
+it("sees text that scrolls up inside a box taller than the window", async () => {
+  let scrolled = 0;
+  const box = {
+    ...element(() => column(0, 3_000)),
+    get scrollTop() {
+      return scrolled;
+    },
+    scrollHeight: 100 * HEIGHT,
+  };
+  page.units = Array.from({ length: 100 }, (_, i) => paragraph(`P${i}`, () => column(i * HEIGHT - scrolled), box));
+  scanner.start();
+  await wait(2_400);
+  accepted = [];
+  scrolled = 14 * HEIGHT;
+  await wait(2_000 + 4 * TICK);
+  expect(names()).toEqual(expect.arrayContaining(["P14", "P15", "P16", "P17", "P18", "P19"]));
 });
 
 it("says that a chapter has no readable text, and takes it back when the text arrives", async () => {

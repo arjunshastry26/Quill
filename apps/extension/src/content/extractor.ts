@@ -12,7 +12,6 @@ const LONG_PARAGRAPH = 1500;
 const SENTENCE_END = /[.!?…]["”'’)]*\s*$/;
 /** How often every paragraph is looked for, even if nothing near the window has moved. */
 const SWEEP_MS = 2000;
-const LINE_PX = 20;
 
 interface TextPiece {
   node: Text;
@@ -287,12 +286,10 @@ export function isOnScreen(unit: TextUnit, ratio: number): boolean {
 }
 
 interface Place {
-  /** The text, relative to the element it starts in. It stays there while the rest stays the same. */
+  /** The text, relative to the element it starts in. */
   text: Box;
-  /** The element's size. */
-  size: number[];
-  /** How far the element is scrolled, and its full extent. Only kept for text that sticks out of it. */
-  scroll: number[] | null;
+  /** What the element looked like then. While that is the same, the text has not moved inside it. */
+  shape: number[];
   /** Whether the text was well outside the window at the last look. */
   away: boolean;
 }
@@ -321,12 +318,19 @@ export function keepPlaces(before: TextUnit[], after: TextUnit[]): void {
   }
 }
 
+const elementOf = (unit: TextUnit): Element => unit.pieces[0]?.node.parentElement ?? unit.block;
+const sides = (box: Box) => [box.left, box.top, box.right, box.bottom];
+
 /**
  * Tells which paragraphs are worth measuring. Measuring text is slow, and every paragraph would
  * need it several times a second. Its place in its element is remembered instead, so that only
  * the element has to be found again.
  */
 export class Lookout {
+  /** The last paragraph of each element that holds several. It moves if any before it does. */
+  private readonly last = new Map<Element, TextUnit>();
+  /** Where those are at this look, relative to their element. */
+  private readonly lastAt = new Map<Element, number[]>();
   /** What was in or near the window at the last look, and where. */
   private near: { unit: TextUnit; state: number[] }[] = [];
   private still = false;
@@ -334,20 +338,31 @@ export class Lookout {
   /** The element asked about last. Paragraphs that share one mostly follow each other. */
   private element: Element | null = null;
   private box: Box = { left: 0, top: 0, right: 0, bottom: 0 };
-  private size: number[] = [];
-  private scroll: number[] | null = null;
+  /** Its size, and where its last paragraph is if it holds several. */
+  private shape: number[] = [];
   private frames: HTMLIFrameElement[] | null = null;
   /** The window with half a screen around it. */
   private view: Box = this.box;
   private pageHeight = 0;
 
+  constructor(units: TextUnit[]) {
+    const met = new Set<Element>();
+    for (const unit of units) {
+      const element = elementOf(unit);
+      if (met.has(element)) this.last.set(element, unit);
+      met.add(element);
+    }
+  }
+
   /** Starts a look at the page. If nothing near the window has moved, the rest is left alone. */
-  begin(now: number): void {
+  begin(now: number, scrolled: boolean): void {
     const before = this.near;
     this.near = [];
     this.element = null;
     this.frames = null;
+    this.lastAt.clear();
     this.still =
+      !scrolled &&
       before.length > 0 &&
       now - this.sweptAt < SWEEP_MS &&
       before.every(({ unit, state }) => same(this.stateOf(unit), state));
@@ -358,10 +373,12 @@ export class Lookout {
   mayShow(unit: TextUnit): boolean {
     if (this.still && unit.place?.away) return false;
     this.turnTo(unit);
-    if (!this.keepsPlace(unit)) unit.place = this.measure(unit);
+    if (!unit.place || !same(unit.place.shape, this.shape)) unit.place = this.measure(unit);
     const { place } = unit;
     if (place) {
-      place.away = !touches(moved(place.text, this.box.left, this.box.top), this.view);
+      const shared = this.last.has(elementOf(unit));
+      const text = moved(place.text, this.box.left, this.box.top);
+      place.away = !touches(text, this.view) && (shared || !touches(this.box, this.view));
       if (place.away) return false;
     }
     this.near.push({ unit, state: this.stateOf(unit) });
@@ -369,13 +386,12 @@ export class Lookout {
   }
 
   private turnTo(unit: TextUnit): void {
-    const element = unit.pieces[0]?.node.parentElement ?? unit.block;
+    const element = elementOf(unit);
     if (element !== this.element) {
       const { left, top, width, height } = element.getBoundingClientRect();
       this.element = element;
       this.box = { left, top, right: left + width, bottom: top + height };
-      this.size = [width, height];
-      this.scroll = null;
+      this.shape = [width, height, ...this.lastIn(element)];
     }
     if (unit.frames !== this.frames) {
       this.frames = unit.frames;
@@ -391,42 +407,37 @@ export class Lookout {
     }
   }
 
-  private keepsPlace({ place }: TextUnit): boolean {
-    if (!place || !same(place.size, this.size)) return false;
-    return !place.scroll || same(place.scroll, this.scrolling());
+  /** Text can move inside an element that keeps its size, as when it scrolls or a picture loads. */
+  private lastIn(element: Element): number[] {
+    const last = this.last.get(element);
+    let at = this.lastAt.get(element);
+    if (last && !at) {
+      const box = this.boxOf(last);
+      at = box ? sides(box) : [NaN];
+      this.lastAt.set(element, at);
+    }
+    return at ?? [];
+  }
+
+  /** Where the text is, relative to the element asked about last. */
+  private boxOf(unit: TextUnit): Box | undefined {
+    const rect = withUnitRange(unit, (range) => range.getBoundingClientRect());
+    return rect && moved(rect, -this.box.left, -this.box.top);
   }
 
   private measure(unit: TextUnit): Place | undefined {
     // An element without a box, as with `display: contents`, does not tell where its text is.
-    if (same(this.size, [0, 0])) return undefined;
-    const rect = withUnitRange(unit, (range) => range.getBoundingClientRect());
-    if (!rect) return undefined;
-    const { box } = this;
-    // Letters may be a little taller than their line.
-    const sticksOut =
-      Math.min(rect.left - box.left, rect.top - box.top) < -LINE_PX ||
-      Math.max(rect.right - box.right, rect.bottom - box.bottom) > LINE_PX;
-    return {
-      text: moved(rect, -box.left, -box.top),
-      size: this.size,
-      scroll: sticksOut ? this.scrolling() : null,
-      away: false,
-    };
-  }
-
-  private scrolling(): number[] {
-    if (this.scroll || !this.element) return this.scroll ?? [];
-    const { scrollLeft, scrollTop, scrollWidth, scrollHeight } = this.element;
-    return (this.scroll = [scrollLeft, scrollTop, scrollWidth, scrollHeight]);
+    if (same(this.shape.slice(0, 2), [0, 0])) return undefined;
+    const text = this.boxOf(unit);
+    return text && { text, shape: this.shape, away: false };
   }
 
   private stateOf(unit: TextUnit): number[] {
     this.turnTo(unit);
     // Without a place there is no telling whether it has moved.
     if (!unit.place) return [NaN];
-    const numbers = [this.box, this.view].flatMap((box) => [box.left, box.top, box.right, box.bottom]);
     // The height tells when something between this text and the rest opens or closes.
-    return [...numbers, this.pageHeight, ...(unit.place.scroll ? this.scrolling() : [])];
+    return [...[this.box, this.view].flatMap(sides), this.pageHeight, ...this.shape];
   }
 }
 
